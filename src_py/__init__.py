@@ -1,8 +1,8 @@
 # ruff: noqa
 """
-# RiaG Python API bindings.
+# RiaGraph Python API bindings.
 
-This package provides a Python API for RiaG graph database management system.
+This package provides a Python API for RiaGraph graph database management system.
 
 To install the package, run:
 ```
@@ -11,10 +11,10 @@ python3 -m pip install riagraph
 
 Example usage:
 ```python
-import riag as lb
+import riag
 
-db = lb.Database("./test")
-conn = lb.Connection(db)
+db = riag.Database("./test")
+conn = riag.Connection(db)
 
 # Define the schema
 conn.execute("CREATE NODE TABLE User(name STRING, age INT64, PRIMARY KEY (name))")
@@ -34,7 +34,7 @@ while results.has_next():
     print(results.get_next())
 ```
 
-The dataset used in this example can be found [here](https://github.com/cntSafety/RiaGraph/tree/master/dataset/demo-db/csv).
+The dataset used in this example can be found [here](https://github.com/cntSafety/RiaGraphDataset/tree/main/demo-db/csv).
 
 """
 
@@ -46,7 +46,7 @@ from pathlib import Path
 # while the package sources live in src_py. Extend the package path so
 # `from . import _riag` can discover the built extension without installation.
 _pkg_dir = Path(__file__).resolve().parent
-_repo_build_pkg_dir = _pkg_dir.parent / "build" / "riagraph"
+_repo_build_pkg_dir = _pkg_dir.parent / "build" / "riag"
 if _repo_build_pkg_dir.is_dir():
     __path__.append(str(_repo_build_pkg_dir))
 

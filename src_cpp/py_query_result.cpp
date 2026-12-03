@@ -79,11 +79,14 @@ bool PyQueryResult::hasNextQueryResult() {
 
 std::unique_ptr<PyQueryResult> PyQueryResult::getNextQueryResult() {
     auto& stateRef = refState();
+    auto keepAlive = state;
+    PyConnectionCall call(*stateRef.connection);
     py::gil_scoped_release release;
     auto nextQueryResult = stateRef.ref().getNextQueryResult();
     py::gil_scoped_acquire acquire;
     auto pyQueryResult = std::make_unique<PyQueryResult>();
     pyQueryResult->state = std::make_shared<PyQueryResultState>();
+    stateRef.connection->queryResults.add(pyQueryResult->state);
     pyQueryResult->state->connection = stateRef.connection;
     pyQueryResult->state->parent = state;
     pyQueryResult->state->borrowed = nextQueryResult;

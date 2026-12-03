@@ -2,13 +2,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-RIAG_DIR="${1:-$(cd "${ROOT_DIR}/.." && pwd)/riagraph}"
+RIAG_DIR="${1:-$(cd "${ROOT_DIR}/.." && pwd)/RiaGraphDev}"
 BUILD_DIR="${ROOT_DIR}/build/pybind"
 CCACHE_DIR="${ROOT_DIR}/.cache/ccache"
 CCACHE_TEMPDIR="${CCACHE_DIR}/tmp"
 
 if [[ ! -d "${RIAG_DIR}" ]]; then
-  echo "riagraph source checkout not found: ${RIAG_DIR}" >&2
+  echo "RiaGraph source checkout not found: ${RIAG_DIR}" >&2
   echo "Set RIAG_SOURCE_DIR to your RiaGraph source tree checkout." >&2
   exit 1
 fi
@@ -111,13 +111,13 @@ cmake "${build_args[@]}"
 # ---------------------------------------------------------------------------
 if compgen -G "${ROOT_DIR}/build/riag/_riag*" &>/dev/null; then
   echo "[pybind] Built extension into ${ROOT_DIR}/build/riag"
-elif compgen -G "${BUILD_DIR}/riagraph/_riag*" &>/dev/null; then
-  echo "[pybind] Built extension into ${BUILD_DIR}/riagraph"
+elif compgen -G "${BUILD_DIR}/riag/_riag*" &>/dev/null; then
+  echo "[pybind] Built extension into ${BUILD_DIR}/riag"
   # Copy to expected location so Makefile's test target finds it.
   mkdir -p "${ROOT_DIR}/build/riag"
-  cp "${BUILD_DIR}"/riagraph/_riag* "${ROOT_DIR}/build/riag/"
+  cp "${BUILD_DIR}"/riag/_riag* "${ROOT_DIR}/build/riag/"
 else
   echo "[pybind] Build finished, but no _riag extension artifact was found." >&2
-  echo "Checked: ${ROOT_DIR}/build/riag and ${BUILD_DIR}/riagraph" >&2
+  echo "Checked: ${ROOT_DIR}/build/riag and ${BUILD_DIR}/riag" >&2
   exit 1
 fi

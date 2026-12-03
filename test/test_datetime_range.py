@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime
 
 import pytest
-import riag as lb
+import riag
 
 # The engine's DATE and TIMESTAMP types reach far beyond Python's datetime range
 # (years 1..9999). Fetching such a value used to take the interpreter down with
@@ -41,7 +41,7 @@ IN_RANGE = [
     ),
     (
         "RETURN cast(timestamp('9999-12-31 23:59:59') AS TIMESTAMP_TZ)",
-        datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.timezone.utc),
+        datetime.datetime(9999, 12, 31, 23, 59, 59, tzinfo=datetime.UTC),
     ),
     (
         "RETURN cast(timestamp('9999-12-31 23:59:59') AS TIMESTAMP_SEC)",
@@ -65,27 +65,27 @@ IN_RANGE = [
 
 @pytest.fixture
 def conn():
-    db = lb.Database(":memory:")
-    connection = lb.Connection(db)
+    db = riag.Database(":memory:")
+    connection = riag.Connection(db)
     yield connection
     connection.close()
     db.close()
 
 
 @pytest.mark.parametrize("query", OUT_OF_RANGE)
-def test_out_of_range_raises_instead_of_crashing(conn: lb.Connection, query: str):
+def test_out_of_range_raises_instead_of_crashing(conn: riag.Connection, query: str):
     with pytest.raises(ValueError, match="outside the range supported by Python's"):
         conn.execute(query).get_all()
 
 
 @pytest.mark.parametrize("query", OUT_OF_RANGE)
-def test_out_of_range_raises_from_get_next(conn: lb.Connection, query: str):
+def test_out_of_range_raises_from_get_next(conn: riag.Connection, query: str):
     result = conn.execute(query)
     with pytest.raises(ValueError, match="outside the range supported by Python's"):
         result.get_next()
 
 
-def test_out_of_range_error_names_the_value(conn: lb.Connection):
+def test_out_of_range_error_names_the_value(conn: riag.Connection):
     with pytest.raises(ValueError, match=r"DATE value .*10000"):
         conn.execute("RETURN date('10000-01-01')").get_all()
     with pytest.raises(ValueError, match=r"TIMESTAMP value .*10000"):
@@ -94,13 +94,13 @@ def test_out_of_range_error_names_the_value(conn: lb.Connection):
 
 @pytest.mark.parametrize(("query", "expected"), IN_RANGE)
 def test_in_range_boundaries_still_convert(
-    conn: lb.Connection, query: str, expected: datetime.date
+    conn: riag.Connection, query: str, expected: datetime.date
 ):
     assert conn.execute(query).get_all() == [[expected]]
 
 
-def test_connection_survives_an_out_of_range_value(conn: lb.Connection):
-    with pytest.raises(ValueError):
+def test_connection_survives_an_out_of_range_value(conn: riag.Connection):
+    with pytest.raises(ValueError, match="outside the range supported by Python's"):
         conn.execute("RETURN date('10000-01-01')").get_all()
     assert conn.execute("RETURN 1").get_all() == [[1]]
     # The engine value is intact: only the Python conversion is refused.
@@ -109,7 +109,7 @@ def test_connection_survives_an_out_of_range_value(conn: lb.Connection):
     ]
 
 
-def test_interval_out_of_timedelta_range_raises(conn: lb.Connection):
+def test_interval_out_of_timedelta_range_raises(conn: riag.Connection):
     # Already an ordinary Python exception; pin it so it stays one.
     with pytest.raises(OverflowError):
         conn.execute("RETURN to_days(1000000000)").get_all()
@@ -121,13 +121,13 @@ def test_dataframe_keeps_dates_past_year_2262():
     # overflows int64 past the year 2262 and silently wrapped to a wrong date.
     np = pytest.importorskip("numpy")
     pytest.importorskip("pandas")
-    db = lb.Database(":memory:")
+    db = riag.Database(":memory:")
     if not db._use_pybind_backend:
         # The C-API backend builds DataFrames through Arrow, which has its own
         # (clean, OverflowError) limit for these dates.
         db.close()
         pytest.skip("pybind DataFrame conversion only")
-    conn = lb.Connection(db)
+    conn = riag.Connection(db)
     df = conn.execute(
         "RETURN date('3000-06-15') AS d, date('10000-01-01') AS far"
     ).get_as_df()

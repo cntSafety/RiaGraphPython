@@ -7,13 +7,13 @@ from typing import Any
 from uuid import UUID
 
 import ground_truth
-import riag as lb
 import polars as pl
 import pyarrow as pa
 import pytest
 import pytz
-from riag.constants import DST, ID, LABEL, NODES, SRC
+import riag
 from pandas import Timestamp
+from riag.constants import DST, ID, LABEL, NODES, SRC
 from type_aliases import ConnDB
 
 _expected_dtypes = {
@@ -94,7 +94,7 @@ _expected_dtypes = {
 
 
 def get_result(
-    query_result: lb.QueryResult, result_type: str, chunk_size: int | None
+    query_result: riag.QueryResult, result_type: str, chunk_size: int | None
 ) -> Any:
     sz = [] if (chunk_size is None or result_type == "pl") else [chunk_size]
     res = getattr(query_result, f"get_as_{result_type}")(*sz)
@@ -128,7 +128,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
     conn, _ = conn_db_readonly
 
     def _test_person_table(
-        _conn: lb.Connection, return_type: str, chunk_size: int | None = None
+        _conn: riag.Connection, return_type: str, chunk_size: int | None = None
     ) -> None:
         query = "MATCH (a:person) RETURN a.* ORDER BY a.ID"
         data = get_result(_conn.execute(query), return_type, chunk_size)
@@ -323,7 +323,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
         )
 
     def _test_movies_table(
-        _conn: lb.Connection, return_type: str, chunk_size: int | None = None
+        _conn: riag.Connection, return_type: str, chunk_size: int | None = None
     ) -> None:
         query = "MATCH (a:movies) RETURN a.length, a.description ORDER BY a.length"
         data = get_result(_conn.execute(query), return_type, chunk_size)
@@ -405,7 +405,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
         )
 
     def _test_utf8_string(
-        _conn: lb.Connection, return_type: str, chunk_size: int | None = None
+        _conn: riag.Connection, return_type: str, chunk_size: int | None = None
     ) -> None:
         query = "MATCH (m:movies) RETURN m.name"
         data = get_result(_conn.execute(query), return_type, chunk_size)
@@ -423,7 +423,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
         )
 
     def _test_in_small_chunk_size(
-        _conn: lb.Connection, return_type: str, chunk_size: int | None = None
+        _conn: riag.Connection, return_type: str, chunk_size: int | None = None
     ) -> None:
         query = "MATCH (a:person) RETURN a.age, a.fName ORDER BY a.ID"
         data = get_result(_conn.execute(query), return_type, chunk_size)
@@ -453,7 +453,7 @@ def test_to_arrow(conn_db_readonly: ConnDB) -> None:
         )
 
     def _test_with_nulls(
-        _conn: lb.Connection, return_type: str, chunk_size: int | None = None
+        _conn: riag.Connection, return_type: str, chunk_size: int | None = None
     ) -> None:
         query = "MATCH (a:person:organisation) RETURN label(a) AS `a.lbl`, a.fName, a.orgCode ORDER BY a.ID"
         data = get_result(_conn.execute(query), return_type, chunk_size)
@@ -582,7 +582,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
             else:
                 assert srcStruct[key] == dstStruct[key]
 
-    def _test_node(_conn: lb.Connection) -> None:
+    def _test_node(_conn: riag.Connection) -> None:
         query = "MATCH (p:person) RETURN p ORDER BY p.ID"
         query_result = _conn.execute(query)
         arrow_tbl = query_result.get_as_arrow()
@@ -604,7 +604,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
         ):
             _test_node_helper(a, b)
 
-    def _test_node_rel(_conn: lb.Connection) -> None:
+    def _test_node_rel(_conn: riag.Connection) -> None:
         query = "MATCH (a:person)-[e:workAt]->(b:organisation) RETURN a, e, b ORDER BY a.ID, b.ID"
         query_result = _conn.execute(query)
         arrow_tbl = query_result.get_as_arrow(3)
@@ -671,7 +671,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
         ):
             _test_node_helper(a, b)
 
-    def _test_marries_table(_conn: lb.Connection) -> None:
+    def _test_marries_table(_conn: riag.Connection) -> None:
         query = (
             "MATCH (a:person)-[e:marries]->(b:person) RETURN e.* ORDER BY a.ID, b.ID"
         )
@@ -693,7 +693,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
         assert len(note_col) == 3
         assert note_col.to_pylist() == [None, "long long long string", "short str"]
 
-    def _test_recursive_rel(_conn: lb.Connection) -> None:
+    def _test_recursive_rel(_conn: riag.Connection) -> None:
         query = "MATCH path=(a:person)-[e:knows*2..2]->(b:person) return path order by (nodes(path)[1]).ID, (nodes(path)[2]).ID, (nodes(path)[3]).ID"
         arrow_tbl = _conn.execute(query).get_as_arrow(0)
         # paths should be:
@@ -742,7 +742,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
                 cur_ids += [node["ID"].as_py()]
             assert expected == cur_ids
 
-    def _test_serial(_conn: lb.Connection) -> None:
+    def _test_serial(_conn: riag.Connection) -> None:
         arrow_tbl = _conn.execute(
             "MATCH (a:moviesSerial) RETURN a.ID AS id"
         ).get_as_arrow(0)
@@ -750,7 +750,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
         assert len(arrow_tbl) == 3
         assert arrow_tbl["id"].to_pylist() == [0, 1, 2]
 
-    def _test_blob(_conn: lb.Connection) -> None:
+    def _test_blob(_conn: riag.Connection) -> None:
         arrow_tbl = _conn.execute(
             "RETURN BLOB('\\\\xBC\\\\xBD\\\\xBA\\\\xAA') as result"
         ).get_as_arrow(1)
@@ -765,7 +765,7 @@ def test_to_arrow_complex(conn_db_readonly: ConnDB) -> None:
     _test_serial(conn)
     _test_blob(conn)
 
-    def test_to_arrow1(conn: lb.Connection) -> None:
+    def test_to_arrow1(conn: riag.Connection) -> None:
         query = "MATCH (a:person)-[e:knows]->(:person) RETURN e.summary"
         res = conn.execute(query)
         arrow_tbl = conn.execute(query).get_as_arrow(
@@ -793,7 +793,9 @@ def test_query_as_arrow_csr_with_rel_ids(conn_db_readonly: ConnDB) -> None:
         for idx in range(indptr[src_rowid], indptr[src_rowid + 1]):
             reconstructed.append([src_rowid, edge_ids[idx], indices[idx]])
 
-    assert reconstructed == rows
+    # The reference query has no ORDER BY, so its row order is engine scan order
+    # (here: by destination), while the CSR is grouped by source row.
+    assert sorted(reconstructed) == sorted(rows)
 
 
 def test_query_as_arrow_csr_with_extra_columns(conn_db_readonly: ConnDB) -> None:
@@ -835,7 +837,9 @@ def test_query_as_arrow_csr_without_rel_ids(conn_db_readonly: ConnDB) -> None:
         for idx in range(indptr[src_rowid], indptr[src_rowid + 1]):
             reconstructed.append([src_rowid, indices[idx]])
 
-    assert reconstructed == rows
+    # The reference query has no ORDER BY, so its row order is engine scan order
+    # (here: by destination), while the CSR is grouped by source row.
+    assert sorted(reconstructed) == sorted(rows)
 
 
 def test_query_as_arrow_csr_rejects_non_csr_shape(conn_db_readonly: ConnDB) -> None:

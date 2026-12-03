@@ -28,10 +28,10 @@ def test_concurrent_first_use_of_the_import_cache(
 
         sys.path.append(r"{build_dir!s}")
 
-        import riag as lb
+        import riag
 
-        db = lb.Database(":memory:")
-        conns = [lb.Connection(db) for _ in range(16)]
+        db = riag.Database(":memory:")
+        conns = [riag.Connection(db) for _ in range(16)]
         start = threading.Barrier(len(conns))
         errors = []
 

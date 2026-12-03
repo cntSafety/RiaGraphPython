@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import threading
 
-import riag as lb
 import pytest
+import riag
 
 
 @pytest.mark.parametrize(
@@ -38,8 +38,8 @@ def test_shared_connection_concurrent_same_query(num_threads: int, iters: int) -
     # Use an explicit max_db_size (1 GB) so the C-API backend does not default
     # to the library's 8 TB mmap region, which fails on CI runners with tight
     # virtual-address limits.
-    db = lb.Database(":memory:", buffer_pool_size=2**28, max_db_size=2**30)
-    conn = lb.Connection(db)
+    db = riag.Database(":memory:", buffer_pool_size=2**28, max_db_size=2**30)
+    conn = riag.Connection(db)
 
     errors: list[tuple[int, list]] = []
     errors_lock = threading.Lock()

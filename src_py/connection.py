@@ -4,6 +4,7 @@ import contextlib
 import functools
 import inspect
 import json
+import operator
 import re
 import threading
 import uuid
@@ -18,17 +19,12 @@ from .query_result import ArrowQueryResult, QueryResult
 from .types import ArrowRelTableLayout
 
 if TYPE_CHECKING:
-    import sys
     from collections.abc import Callable
     from types import TracebackType
+    from typing import Self
 
     from .database import Database
     from .types import Type
-
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
 
 
 def _capi_value_signature(value: Any) -> tuple:
@@ -341,8 +337,7 @@ def _tracks_call(method: _Method) -> _Method:
     def wrapper(self: Connection, *args: Any, **kwargs: Any) -> Any:
         with self._calls:
             if self._closing:
-                msg = "Connection is closed."
-                raise RuntimeError(msg)
+                raise RuntimeError(self._closed_message())
             if self._calls_in_flight and _called_from_udf(self):
                 # UDFs run inside the query in flight, which holds the
                 # connection, so the call could wait for itself forever.
@@ -360,6 +355,28 @@ def _tracks_call(method: _Method) -> _Method:
                 self._calls.notify_all()
 
     return cast("_Method", wrapper)
+
+
+def _check_database_close_allowed(database: Database) -> None:
+    """
+    Raise if Database.close() would wait for a call that cannot finish before it returns.
+
+    Database.close() closes its connections, which waits for the calls running on them. A UDF
+    runs inside the query in flight, and a call on this thread lower in the stack is waiting
+    for this one, so neither would ever end.
+    """
+    stack = _active_stack()
+    if not stack:
+        return
+    connections = list(database._connections)
+    if any(entry is _UDF for entry in stack) and any(
+        conn._calls_in_flight for conn in connections
+    ):
+        msg = "close() cannot be called from a UDF while a connection of the database runs a query."
+        raise RuntimeError(msg)
+    if any(entry is conn for entry in stack for conn in connections):
+        msg = "close() cannot be called from a call on a connection of the database."
+        raise RuntimeError(msg)
 
 
 def _stacklevel_outside_module() -> int:
@@ -383,6 +400,15 @@ def _marks_udf_call(udf: Callable[..., Any]) -> Callable[..., Any]:
             stack.pop()
 
     return wrapper
+
+
+def _setting_value(name: str, value: int) -> int:
+    """Validate a connection setting before it is queued; the engine takes a uint64."""
+    value = operator.index(value)
+    if not 0 <= value < 2**64:
+        msg = f"{name} must be between 0 and 2**64 - 1; found {value}."
+        raise ValueError(msg)
+    return value
 
 
 class Connection:
@@ -409,8 +435,15 @@ class Connection:
         self._closing = False
         self._calls = threading.Condition()
         self._calls_in_flight = 0
+        # Reads of this connection's query results in flight; close() waits for them too.
+        self._reads_in_flight = 0
         self._prefer_pybind = False
+        # Native setter name -> value, applied before the next query.
+        self._pending_settings: dict[str, int] = {}
+        self._pending_settings_lock = threading.Lock()
+        self._apply_settings_lock = threading.Lock()
         self._query_results: WeakSet[QueryResult] = WeakSet()
+        self._prepared_statements: WeakSet[PreparedStatement] = WeakSet()
         self._capi_scan_tables: set[str] = set()
         # Implicit prepared-statement cache, shared by the pybind and
         # C-API paths.  The key is (query, backend_param_signature) so that two
@@ -440,18 +473,27 @@ class Connection:
     def init_connection(self) -> None:
         """Establish a connection to the database, if not already initalised."""
         if self.is_closed:
-            error_msg = "Connection is closed."
-            raise RuntimeError(error_msg)
+            raise RuntimeError(self._closed_message())
         self.database.init_database()
         if self._connection is None:
-            backend_module = (
-                get_pybind_module()
-                if self.database._use_pybind_backend
-                else get_capi_module()
-            )
-            self._connection = backend_module.Connection(
-                self.database._database, self.num_threads
-            )
+            # Under the database's lock, so that Database.close() either sees this native
+            # connection and closes it, or this raises "Database is closed".
+            with self.database._lifecycle:
+                self.database.check_for_database_close()
+                if self._connection is None:
+                    backend_module = (
+                        get_pybind_module()
+                        if self.database._use_pybind_backend
+                        else get_capi_module()
+                    )
+                    self._connection = backend_module.Connection(
+                        self.database._database, self.num_threads
+                    )
+
+    def _closed_message(self) -> str:
+        if self.database.is_closed:
+            return "Database is closed"
+        return "Connection is closed."
 
     def _using_pybind_backend(self) -> bool:
         return bool(
@@ -463,20 +505,60 @@ class Connection:
         """
         Set the maximum number of threads for executing queries.
 
+        The setting applies from the next query on this connection; this call
+        does not wait for a running query.
+
         Parameters
         ----------
         num_threads : int
-            Maximum number of threads to use for executing queries.
+            Maximum number of threads to use for executing queries; 0 uses the
+            database's limit.
+
+        Raises
+        ------
+        TypeError
+            If `num_threads` is not an integer.
+        ValueError
+            If `num_threads` is negative or does not fit in 64 bits.
 
         """
+        num_threads = _setting_value("num_threads", num_threads)
         self.init_connection()
-        self._connection.set_max_threads_for_exec(num_threads)
+        with self._pending_settings_lock:
+            self._pending_settings["set_max_threads_for_exec"] = num_threads
+
+    def _apply_pending_settings(self) -> None:
+        # The engine applies settings under the lock a running query holds, so
+        # they are applied here, before a query, rather than in the setters.
+        with self._apply_settings_lock:
+            with self._pending_settings_lock:
+                pending, self._pending_settings = self._pending_settings, {}
+            for setter, value in pending.items():
+                getattr(self._connection, setter)(value)
 
     def _register_query_result(self, query_result: QueryResult) -> None:
         self._query_results.add(query_result)
 
     def _unregister_query_result(self, query_result: QueryResult) -> None:
         self._query_results.discard(query_result)
+
+    def _register_prepared_statement(self, statement: PreparedStatement) -> None:
+        self._prepared_statements.add(statement)
+
+    def _begin_result_read(self) -> None:
+        """Count a read of one of this connection's query results, so that close() waits for it."""
+        with self._calls:
+            if self._closing:
+                raise RuntimeError(self._closed_message())
+            self._reads_in_flight += 1
+        # A finalizer that runs mid-read and closes this connection would wait for the read.
+        _active_stack().append(self)
+
+    def _end_result_read(self) -> None:
+        _active_stack().pop()
+        with self._calls:
+            self._reads_in_flight -= 1
+            self._calls.notify_all()
 
     def close(self) -> None:
         """
@@ -499,22 +581,29 @@ class Connection:
             raise RuntimeError(msg)
 
         with self._calls:
-            # Idempotent under concurrent close(): check-and-set inside the
-            # lock so two threads cannot both run the teardown tail.
-            if self.is_closed or self._closing:
+            if self.is_closed:
                 return
             if self._calls_in_flight and _called_from_udf(self):
                 # UDFs run inside the query in flight, so waiting for it would
                 # never end.
                 msg = "close() cannot be called from a UDF while the connection runs a query."
                 raise RuntimeError(msg)
+            # Another thread is closing it: return once it is closed, as
+            # Database.close() relies on, or take over if that close() was aborted.
+            # Check-and-set inside the lock so two threads cannot both run the
+            # teardown tail.
+            while self._closing:
+                self._calls.wait()
+                if self.is_closed:
+                    return
             self._closing = True
             try:
-                while self._calls_in_flight:
+                while self._calls_in_flight or self._reads_in_flight:
                     # An interrupt that arrives while the query is still compiling is
                     # cleared when execution starts, so repeat it until the call returns.
-                    with contextlib.suppress(RuntimeError):
-                        self.interrupt()
+                    if self._calls_in_flight:
+                        with contextlib.suppress(RuntimeError):
+                            self.interrupt()
                     self._calls.wait(timeout=0.05)
             except BaseException:
                 # Don't brick the connection if the wait is aborted
@@ -523,9 +612,29 @@ class Connection:
                 self._calls.notify_all()
                 raise
 
+        try:
+            self._close_native()
+        finally:
+            with self._calls:
+                self.is_closed = True
+                self._calls.notify_all()
+            self.database._unregister_connection(self)
+
+    def _close_native(self) -> None:
+        # The native objects of a database that is already closed are gone, and
+        # the C-API ones must not be destroyed a second time.
+        native_open = not self.database._native_closed
+        parent = (
+            "the parent database is closed"
+            if self.database.is_closed
+            else "the parent connection is closed"
+        )
         for query_result in list(self._query_results):
-            query_result.close()
+            query_result._close(parent)
         self._query_results.clear()
+        for statement in list(self._prepared_statements):
+            statement.close()
+        self._prepared_statements.clear()
         # Destroy the C++ ``riag_prepared_statement`` held by every cached
         # entry before we drop the references.  ``riag_prepared_statement``
         # does not own a Python ``__del__`` so the entries would otherwise
@@ -544,15 +653,13 @@ class Connection:
                         close_fn()
             self._pybind_implicit_prepared_cache.clear()
 
-        if self._connection is not None and not self.database.is_closed:
+        if self._connection is not None and native_open:
             self._connection.close()
         self._connection = None
 
-        if self._py_connection is not None and not self.database.is_closed:
+        if self._py_connection is not None and native_open:
             self._py_connection.close()
         self._py_connection = None
-        self.is_closed = True
-        self.database._unregister_connection(self)
 
     def __enter__(self) -> Self:
         return self
@@ -871,7 +978,12 @@ class Connection:
         if pybind_db is None:
             return None
         if self._py_connection is None:
-            self._py_connection = pybind_module.Connection(pybind_db, self.num_threads)
+            with self.database._lifecycle:
+                self.database.check_for_database_close()
+                if self._py_connection is None:
+                    self._py_connection = pybind_module.Connection(
+                        pybind_db, self.num_threads
+                    )
         return self._py_connection
 
     def _execute_with_pybind(
@@ -979,6 +1091,7 @@ class Connection:
             parameters = {}
 
         self.init_connection()
+        self._apply_pending_settings()
         if not isinstance(parameters, dict):
             msg = f"Parameters must be a dict; found {type(parameters)}."
             raise RuntimeError(msg)  # noqa: TRY004
@@ -994,7 +1107,7 @@ class Connection:
                 query_result_internal = self._execute_with_pybind(query, parameters)
             else:
                 query_result_internal = self._connection.execute(
-                    query._prepared_statement,
+                    query._native(),
                     parameters,
                 )
         elif isinstance(query, str) and (
@@ -1026,7 +1139,7 @@ class Connection:
                     else query
                 )
                 query_result_internal = self._connection.execute(
-                    prepared_statement._prepared_statement, parameters
+                    prepared_statement._native(), parameters
                 )
         if not query_result_internal.isSuccess():
             raise RuntimeError(query_result_internal.getErrorMessage())
@@ -1063,6 +1176,7 @@ class Connection:
         This is the efficient path for CSR-aware Arrow export.
         """
         self.init_connection()
+        self._apply_pending_settings()
         if not self._using_pybind_backend():
             query_result_internal = self._connection.query(query)
         else:
@@ -1181,14 +1295,26 @@ class Connection:
         """
         Set the query timeout value in ms for executing queries.
 
+        The timeout applies from the next query on this connection; this call
+        does not wait for a running query.
+
         Parameters
         ----------
         timeout_in_ms : int
             query timeout value in ms for executing queries.
 
+        Raises
+        ------
+        TypeError
+            If `timeout_in_ms` is not an integer.
+        ValueError
+            If `timeout_in_ms` is negative or does not fit in 64 bits.
+
         """
+        timeout_in_ms = _setting_value("timeout_in_ms", timeout_in_ms)
         self.init_connection()
-        self._connection.set_query_timeout(timeout_in_ms)
+        with self._pending_settings_lock:
+            self._pending_settings["set_query_timeout"] = timeout_in_ms
 
     def interrupt(self) -> None:
         """
@@ -1311,6 +1437,7 @@ class Connection:
 
         """
         self.init_connection()
+        self._apply_pending_settings()
         try:
             query_result_internal = self._connection.create_arrow_table(
                 table_name, dataframe
@@ -1344,6 +1471,7 @@ class Connection:
 
         """
         self.init_connection()
+        self._apply_pending_settings()
         try:
             query_result_internal = self._connection.drop_arrow_table(table_name)
         except NotImplementedError:
@@ -1405,6 +1533,7 @@ class Connection:
 
         """
         self.init_connection()
+        self._apply_pending_settings()
         layout_value = (
             layout.value if isinstance(layout, ArrowRelTableLayout) else str(layout)
         ).upper()

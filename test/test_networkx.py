@@ -3,8 +3,8 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
-from riag.constants import LABEL
 from pandas import Timedelta, Timestamp
+from riag.constants import LABEL
 from type_aliases import ConnDB
 
 

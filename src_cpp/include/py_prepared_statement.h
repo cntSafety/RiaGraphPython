@@ -17,6 +17,8 @@ public:
 
     bool isSuccess() const;
 
+    void close();
+
 private:
     std::shared_ptr<PyPreparedStatementState> state;
 };

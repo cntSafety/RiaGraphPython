@@ -2,7 +2,7 @@
 Graph-based Jepsen Bank Test — MVCC anomaly detector.
 
 A pytest port of adsharma/mvcc-bank (https://github.com/adsharma/mvcc-bank),
-adapted to use riagraph directly and fit into the tools/python_api/test
+adapted to use riag directly and fit into the tools/python_api/test
 pytest suite.
 
 Anomalies checked
@@ -32,8 +32,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-import riag as lb
 import pytest
+import riag
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -70,8 +70,8 @@ def build_edges(n: int, prob: float, rng: random.Random) -> list[tuple[int, int]
     return edges
 
 
-def setup_db(db: lb.Database, n: int, edges: list[tuple[int, int]]) -> None:
-    with lb.Connection(db) as conn:
+def setup_db(db: riag.Database, n: int, edges: list[tuple[int, int]]) -> None:
+    with riag.Connection(db) as conn:
         conn.execute(
             "CREATE NODE TABLE Account (id INT64, balance INT64, PRIMARY KEY (id))"
         )
@@ -113,13 +113,13 @@ class Stats:
 # Worker threads
 # ---------------------------------------------------------------------------
 def write_worker(
-    db: lb.Database,
+    db: riag.Database,
     edges: list[tuple[int, int]],
     stats: Stats,
     stop: threading.Event,
     rng: random.Random,
 ) -> None:
-    conn = lb.Connection(db)
+    conn = riag.Connection(db)
     while not stop.is_set():
         if not edges:
             break
@@ -150,7 +150,7 @@ def write_worker(
                 try:
                     conn.execute("ROLLBACK")
                 except Exception:
-                    conn = lb.Connection(db)
+                    conn = riag.Connection(db)
                 if "Write-write conflict" in str(exc):
                     stats.inc("write_conflicts")
                     if attempt == RETRY_LIMIT - 1:
@@ -161,13 +161,13 @@ def write_worker(
 
 
 def read_worker(
-    db: lb.Database,
+    db: riag.Database,
     stats: Stats,
     stop: threading.Event,
     total_money: int,
     n: int,
 ) -> None:
-    conn = lb.Connection(db)
+    conn = riag.Connection(db)
     tag = threading.current_thread().name
     while not stop.is_set():
         try:
@@ -226,7 +226,7 @@ def read_worker(
             try:
                 conn.execute("ROLLBACK")
             except Exception:
-                conn = lb.Connection(db)
+                conn = riag.Connection(db)
             stats.inc("reads_failed")
 
 
@@ -247,14 +247,14 @@ def run_bank_test(
     edges = build_edges(N_ACCOUNTS, EDGE_PROB, rng)
 
     try:
-        db = lb.Database(
+        db = riag.Database(
             str(db_path),
             enable_multi_writes=enable_multi_writes,
             max_db_size=max_db_size,
         )
     except TypeError:
         # Fallback if binding patch is not applied
-        db = lb.Database(str(db_path), max_db_size=max_db_size)
+        db = riag.Database(str(db_path), max_db_size=max_db_size)
 
     setup_db(db, N_ACCOUNTS, edges)
 
@@ -295,7 +295,7 @@ def run_bank_test(
 def test_single_writer_no_anomalies(tmp_path: Path, max_db_size: int) -> None:
     """Baseline: single writer, no concurrent write transactions."""
     stats = run_bank_test(
-        tmp_path / "bank_single.lbdb",
+        tmp_path / "bank_single.riag",
         n_writers=1,
         n_readers=2,
         duration=DURATION_SINGLE_WRITER,
@@ -314,7 +314,7 @@ def test_multi_writer_no_anomalies(tmp_path: Path, max_db_size: int) -> None:
     happen is any MVCC anomaly visible to snapshot-isolated readers.
     """
     stats = run_bank_test(
-        tmp_path / "bank_multi.lbdb",
+        tmp_path / "bank_multi.riag",
         n_writers=4,
         n_readers=2,
         duration=DURATION_MULTI_WRITER,
@@ -335,7 +335,7 @@ def test_multi_writer_stress_no_anomalies(tmp_path: Path, max_db_size: int) -> N
     Marked @pytest.mark.slow — skipped in fast CI runs unless -m slow is passed.
     """
     stats = run_bank_test(
-        tmp_path / "bank_stress.lbdb",
+        tmp_path / "bank_stress.riag",
         n_writers=8,
         n_readers=4,
         duration=60,

@@ -339,7 +339,7 @@ def test_param_error4(conn_db_readonly: ConnDB) -> None:
     conn, _ = conn_db_readonly
     with pytest.raises(
         RuntimeError,
-        match="Runtime exception: Cannot convert Python object to RiaG value : INT8  is incompatible with TIMESTAMP",
+        match=r"Runtime exception: Cannot convert Python object to RiaG(raph)? value : INT8  is incompatible with TIMESTAMP",
     ):
         conn.execute(
             "MATCH (a:person {workedHours: $1}) RETURN COUNT(*);",
@@ -390,3 +390,72 @@ def test_null_handling(conn_db_readwrite: ConnDB) -> None:
     assert result.has_next()
     result.get_next()[0] = "1c4e35a9-c6cb-4517-971f-37f209c71e64"
     assert not result.has_next()
+
+
+@pytest.mark.parametrize("value", [-(2**63), 2**63 - 1, 2**31, -(2**31) - 1])
+def test_int64_boundary_param_roundtrip(conn_db_in_mem: ConnDB, value: int) -> None:
+    conn, _ = conn_db_in_mem
+    assert conn.execute("RETURN $x", {"x": value}).get_all() == [[value]]
+
+
+@pytest.mark.parametrize("value", [2**63, -(2**63) - 1, 2**70])
+def test_int_param_outside_int64_raises(conn_db_in_mem: ConnDB, value: int) -> None:
+    # The C-API backend used to wrap these modulo 2**64 (2**70 came back as 0).
+    conn, _ = conn_db_in_mem
+    with pytest.raises((OverflowError, RuntimeError)):
+        conn.execute("RETURN $x", {"x": value}).get_all()
+
+
+def test_unsupported_param_type_leaves_no_unraisable_error() -> None:
+    # A failed prepare used to make PreparedStatement.__del__ print
+    # "Exception ignored ... no attribute '_prepared_statement'" to stderr.
+    import subprocess
+    import sys
+    from textwrap import dedent
+
+    code = dedent("""
+        import riag
+        conn = riag.Connection(riag.Database(":memory:"))
+        try:
+            conn.execute("RETURN $v", {"v": object()})
+        except Exception:
+            pass
+        else:
+            raise SystemExit("unsupported parameter type was accepted")
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Exception ignored" not in proc.stderr, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_type"),
+    [
+        ("1.5", "DECIMAL(2, 1)"),
+        ("-123.456", "DECIMAL(6, 3)"),
+        ("1E+3", "DECIMAL(4, 0)"),
+        ("0.05", "DECIMAL(2, 2)"),
+        ("12345678901234567890.123456789012345678", "DECIMAL(38, 18)"),
+    ],
+)
+def test_decimal_param(conn_db_in_mem: ConnDB, value: str, expected_type: str) -> None:
+    from decimal import Decimal
+
+    conn, _ = conn_db_in_mem
+    result = conn.execute("RETURN $v, typeof($v)", {"v": Decimal(value)}).get_all()
+    assert result == [[Decimal(value), expected_type]]
+
+
+def test_decimal_param_into_decimal_column(conn_db_in_mem: ConnDB) -> None:
+    from decimal import Decimal
+
+    conn, _ = conn_db_in_mem
+    conn.execute(
+        "CREATE NODE TABLE Price(id INT64, amount DECIMAL(10, 2), PRIMARY KEY(id))"
+    )
+    conn.execute("CREATE (:Price {id: 1, amount: $a})", {"a": Decimal("19.99")})
+    assert conn.execute("MATCH (p:Price) RETURN p.amount").get_all() == [
+        [Decimal("19.99")]
+    ]

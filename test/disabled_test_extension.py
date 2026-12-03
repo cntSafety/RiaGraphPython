@@ -46,7 +46,7 @@ def test_extension_install_httpfs(
     extension_path = (
         Path(userdir)
         .joinpath(
-            ".lbdb",
+            ".riag",
             "extension",
             extension_version,
             extension_extension_dir_prefix,
@@ -56,7 +56,7 @@ def test_extension_install_httpfs(
         .resolve()
     )
     opener = urllib.request.build_opener()
-    opener.addheaders = [("User-agent", "RiaG Test Suite")]
+    opener.addheaders = [("User-agent", "RiaGraph Test Suite")]
     urllib.request.install_opener(opener)
     download_url = f"https://cntsafety.github.io/RiaGraphExtension/v{extension_version}/{extension_extension_dir_prefix}/httpfs/libhttpfs.riag_extension"
     temp_path = Path(tmpdir) / "libhttpfs.riag_extension"

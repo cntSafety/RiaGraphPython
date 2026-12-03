@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import riag as lb
-import riag.connection as lb_connection
 import pytest
+import riag
+import riag.connection as riag_connection
 
 
 class _FakeResult:
@@ -64,12 +64,13 @@ class _FakeDatabase:
         self._use_pybind_backend = True
         self._database = object()
         self.is_closed = False
-        self.registered_connections: list[lb.Connection] = []
+        self._native_closed = False
+        self.registered_connections: list[riag.Connection] = []
 
-    def _register_connection(self, connection: lb.Connection) -> None:
+    def _register_connection(self, connection: riag.Connection) -> None:
         self.registered_connections.append(connection)
 
-    def _unregister_connection(self, connection: lb.Connection) -> None:
+    def _unregister_connection(self, connection: riag.Connection) -> None:
         self.registered_connections.remove(connection)
 
     def init_database(self) -> None:
@@ -80,26 +81,28 @@ class _FakeDatabase:
 def fake_pybind_connection(monkeypatch: pytest.MonkeyPatch) -> _FakePybindConnection:
     fake_pybind = _FakePybindConnection()
 
-    monkeypatch.setattr(lb_connection, "get_pybind_module", lambda: SimpleNamespace())
+    monkeypatch.setattr(riag_connection, "get_pybind_module", lambda: SimpleNamespace())
     monkeypatch.setattr(
-        lb.Connection,
+        riag.Connection,
         "init_connection",
         lambda self: setattr(self, "_connection", _FakeBackendConnection()),
     )
 
-    def _get_pybind_connection(self: lb.Connection) -> _FakePybindConnection:
+    def _get_pybind_connection(self: riag.Connection) -> _FakePybindConnection:
         if self._py_connection is None:
             self._py_connection = fake_pybind
         return self._py_connection
 
-    monkeypatch.setattr(lb.Connection, "_get_pybind_connection", _get_pybind_connection)
+    monkeypatch.setattr(
+        riag.Connection, "_get_pybind_connection", _get_pybind_connection
+    )
     return fake_pybind
 
 
 def test_pybind_implicit_prepare_reuses_same_query(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("RETURN $value", {"value": 1})
     conn.execute("RETURN $value", {"value": 2})
@@ -119,7 +122,7 @@ def test_pybind_implicit_prepare_reuses_same_query(
 def test_pybind_implicit_prepare_does_not_share_different_queries(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("RETURN $value", {"value": 1})
     conn.execute("RETURN $other", {"other": 1})
@@ -133,7 +136,7 @@ def test_pybind_implicit_prepare_does_not_share_different_queries(
 def test_pybind_implicit_prepare_segregates_by_integer_width(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("RETURN $value", {"value": 1})
     conn.execute("RETURN $value", {"value": 1000})
@@ -150,7 +153,7 @@ def test_pybind_implicit_prepare_segregates_by_integer_width(
 def test_pybind_no_parameter_query_skips_prepare_cache(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("RETURN 1")
 
@@ -161,7 +164,7 @@ def test_pybind_no_parameter_query_skips_prepare_cache(
 def test_pybind_close_clears_implicit_prepare_cache(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("RETURN $value", {"value": 1})
 
@@ -182,7 +185,7 @@ def test_pybind_implicit_prepare_segregates_by_parameter_shape(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
     """The same query with different parameter shapes must not share a plan."""
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     # Same keys ``key``/``value`` with matching list lengths -> MAP.
     conn.execute("RETURN $st", {"st": {"key": [1, 2, 3], "value": [3, 7, 98]}})
@@ -209,7 +212,7 @@ def test_pybind_implicit_prepare_reuses_same_struct_shape(
     fake_pybind_connection: _FakePybindConnection,
 ) -> None:
     """Two calls that produce the same structural signature reuse the cache."""
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     # Same fields, different values -> identical signature.
     conn.execute("RETURN $st", {"st": {"key1": [1, 2, 3], "value": [3, 7, 98]}})
@@ -232,7 +235,7 @@ def test_pybind_implicit_prepare_segregates_struct_list_by_int_width(
     the first call's must not reuse the narrower cached statement (values
     were silently dropped/truncated through the stale plan).
     """
-    conn = lb.Connection(_FakeDatabase())
+    conn = riag.Connection(_FakeDatabase())
 
     conn.execute("UNWIND $rows AS r RETURN r.d", {"rows": [{"d": 0}]})
     conn.execute("UNWIND $rows AS r RETURN r.d", {"rows": [{"d": 1}, {"d": 128}]})

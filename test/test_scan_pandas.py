@@ -12,11 +12,11 @@ try:
 except ImportError:
     from backports.zoneinfo import ZoneInfo  # type: ignore[no-redef]
 
-import riag as lb
+import riag
 from riag.constants import ID, LABEL
 
 
-def validate_scan_pandas_results(results: lb.QueryResult) -> None:
+def validate_scan_pandas_results(results: riag.QueryResult) -> None:
     assert results.get_next() == [
         True,
         1,

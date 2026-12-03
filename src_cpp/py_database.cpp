@@ -75,10 +75,17 @@ PyDatabase::PyDatabase(const std::string& databasePath, uint64_t bufferPoolSize,
 }
 
 PyDatabase::~PyDatabase() {
-    close();
+    // Collected without close(): the database lives on while its connections and results do.
+    state.reset();
 }
 
 void PyDatabase::close() {
+    if (state == nullptr) {
+        return;
+    }
+    // Destroys the connections, results and prepared statements still referenced elsewhere, so
+    // that the files are closed when this returns.
+    state->close();
     state.reset();
 }
 

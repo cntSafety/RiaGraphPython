@@ -4,8 +4,8 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-import riag as lb
 import pytest
+import riag
 from type_aliases import ConnDB
 
 if TYPE_CHECKING:
@@ -13,9 +13,9 @@ if TYPE_CHECKING:
 
 
 def test_connection_close(tmp_path: Path) -> None:
-    db_path = tmp_path / "test_connection_close.lbdb"
-    db = lb.Database(database_path=db_path, read_only=False)
-    conn = lb.Connection(db)
+    db_path = tmp_path / "test_connection_close.riag"
+    db = riag.Database(database_path=db_path, read_only=False)
+    conn = riag.Connection(db)
     conn.close()
     assert conn.is_closed
     with pytest.raises(RuntimeError):
@@ -24,9 +24,9 @@ def test_connection_close(tmp_path: Path) -> None:
 
 
 def test_connection_close_context_manager(tmp_path: Path) -> None:
-    db_path = tmp_path / "test_connection_close_context_manager.lbdb"
-    with lb.Database(database_path=db_path, read_only=False) as db:
-        with lb.Connection(db) as conn:
+    db_path = tmp_path / "test_connection_close_context_manager.riag"
+    with riag.Database(database_path=db_path, read_only=False) as db:
+        with riag.Connection(db) as conn:
             pass
         assert conn.is_closed
         with pytest.raises(RuntimeError):

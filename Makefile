@@ -10,7 +10,7 @@ PYTHONPATH=
 SHELL=/usr/bin/env bash
 VENV=.venv
 UV_CACHE_DIR?=$(CURDIR)/.cache/uv
-RIAG_SOURCE_DIR?=$(abspath ../riagraph)
+RIAG_SOURCE_DIR?=$(abspath ../RiaGraphDev)
 
 ifeq ($(OS),Windows_NT)
 	VENV_BIN=$(VENV)/Scripts
@@ -55,7 +55,7 @@ build: bootstrap-capi ## Prepare standalone C-API runtime assets
 build-pybind-subdir: requirements ## Build pybind from this repo using RiaGraph sources at RIAG_SOURCE_DIR
 	bash scripts/build_pybind_from_subdir.sh "$(RIAG_SOURCE_DIR)"
 
-test-pybind-subdir: build-pybind-subdir ## Run tests against pybind build produced from ./riagraph
+test-pybind-subdir: build-pybind-subdir ## Run tests against pybind build produced from ../RiaGraphDev
 	export PYTHONPATH=./build
 	$(VENV_BIN)/pytest -q
 

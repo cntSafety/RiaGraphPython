@@ -32,6 +32,8 @@ class PreparedStatement:
             parameters = {}
         self._prepared_statement = connection._connection.prepare(query, parameters)
         self._connection = connection
+        # Closed with the connection, and so before its database is destroyed.
+        connection._register_prepared_statement(self)
 
     def close(self) -> None:
         """
@@ -43,11 +45,21 @@ class PreparedStatement:
         The pybind variant is managed by ``shared_ptr`` and can be dropped
         without an explicit call.
 
-        ``Connection.close()`` iterates the implicit prepared-statement cache
-        and calls this method on every cached entry so that resources are
-        freed when the connection is closed.
+        ``Connection.close()``, and with it ``Database.close()``, calls this
+        method on every prepared statement of the connection so that resources
+        are freed before the database is destroyed.
         """
-        close_fn = getattr(self._prepared_statement, "close", None)
+        # __init__ may have raised before the attribute was set (e.g. an
+        # unsupported parameter type); __del__ still calls close() then.
+        prepared_statement = getattr(self, "_prepared_statement", None)
+        if prepared_statement is None:
+            return
+        self._prepared_statement = None
+        connection = getattr(self, "_connection", None)
+        if connection is not None and connection.database._native_closed:
+            # The database destroyed its native objects already, this one with them.
+            return
+        close_fn = getattr(prepared_statement, "close", None)
         if callable(close_fn):
             close_fn()
 
@@ -63,7 +75,7 @@ class PreparedStatement:
         bool
             True if the prepared statement is successfully prepared.
         """
-        return self._prepared_statement.is_success()
+        return self._native().is_success()
 
     def get_error_message(self) -> str:
         """
@@ -74,4 +86,15 @@ class PreparedStatement:
         str
             Error message.
         """
-        return self._prepared_statement.get_error_message()
+        return self._native().get_error_message()
+
+    def _native(self) -> Any:
+        """Return the backend prepared statement, or raise if it is closed."""
+        if self._prepared_statement is None:
+            msg = (
+                "Database is closed"
+                if self._connection.database.is_closed
+                else "Prepared statement is closed"
+            )
+            raise RuntimeError(msg)
+        return self._prepared_statement

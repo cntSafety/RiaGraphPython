@@ -8,15 +8,15 @@ from textwrap import dedent
 from typing import TYPE_CHECKING
 
 import pytest
-import riag as lb
+import riag
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def test_capi_backend_basic_query() -> None:
-    db = lb.Database(":memory:")
-    conn = lb.Connection(db)
+    db = riag.Database(":memory:")
+    conn = riag.Connection(db)
 
     result = conn.execute("RETURN 1 AS a;")
     assert result.get_next() == [1]
@@ -26,8 +26,8 @@ def test_capi_backend_basic_query() -> None:
 
 
 def test_capi_backend_parameter_binding() -> None:
-    db = lb.Database(":memory:")
-    conn = lb.Connection(db)
+    db = riag.Database(":memory:")
+    conn = riag.Connection(db)
 
     assert conn.execute("RETURN $x + 1 AS v;", {"x": 1}).get_next()[0] == 2
     assert conn.execute("RETURN $d AS v;", {"d": date(2024, 1, 2)}).get_next()[
@@ -71,11 +71,11 @@ def test_capi_backend_exits_cleanly_next_to_pybind(build_dir: Path) -> None:
     code = dedent(f"""
         import sys
         sys.path.append(r"{build_dir!s}")
-        import riag as lb
+        import riag
         from riag._backend import get_pybind_module
 
-        db = lb.Database(":memory:")
-        conn = lb.Connection(db)
+        db = riag.Database(":memory:")
+        conn = riag.Connection(db)
         assert conn.execute("RETURN 1 + 1").get_next() == [2]
         get_pybind_module()
         assert conn.execute("UNWIND range(1, 3) AS x RETURN sum(x)").get_next() == [6]

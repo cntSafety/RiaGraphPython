@@ -6,7 +6,12 @@
 void PyPreparedStatement::initialize(py::handle& m) {
     py::class_<PyPreparedStatement>(m, "PreparedStatement")
         .def("get_error_message", &PyPreparedStatement::getErrorMessage)
-        .def("is_success", &PyPreparedStatement::isSuccess);
+        .def("is_success", &PyPreparedStatement::isSuccess)
+        .def("close", &PyPreparedStatement::close);
+}
+
+void PyPreparedStatement::close() {
+    state.reset();
 }
 
 py::str PyPreparedStatement::getErrorMessage() const {

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import riag as lb
 import pytest
+import riag
 from type_aliases import ConnDB
 
 
@@ -23,14 +23,14 @@ def test_db_path_exception() -> None:
     path = ":memory:"
     error_message = "Cannot open an in-memory database under READ ONLY mode."
     with pytest.raises(RuntimeError, match=error_message):
-        lb.Database(path, read_only=True)
+        riag.Database(path, read_only=True)
 
 
 def test_read_only_exception(conn_db_readonly: ConnDB) -> None:
     _, db = conn_db_readonly
     path = db.database_path
-    read_only_db = lb.Database(path, read_only=True)
-    conn = lb.Connection(read_only_db)
+    read_only_db = riag.Database(path, read_only=True)
+    conn = riag.Connection(read_only_db)
     with pytest.raises(
         RuntimeError, match=r"Cannot execute write operations in a read-only database!"
     ):
@@ -42,13 +42,13 @@ def test_max_db_size_exception() -> None:
         RuntimeError,
         match=r"Buffer manager exception: The given max db size should be at least 8388608 bytes.",
     ):
-        lb.Database("test.db", max_db_size=1024)
+        riag.Database("test.db", max_db_size=1024)
 
     with pytest.raises(
         RuntimeError,
         match=r"Buffer manager exception: The given max db size should be a power of 2.",
     ):
-        lb.Database("test.db", max_db_size=8388609)
+        riag.Database("test.db", max_db_size=8388609)
 
 
 def test_buffer_pool_size_exception() -> None:
@@ -56,7 +56,7 @@ def test_buffer_pool_size_exception() -> None:
         RuntimeError,
         match=r"Buffer manager exception: The given buffer pool size should be at least 4096 bytes.",
     ):
-        lb.Database("test.db", buffer_pool_size=1024)
+        riag.Database("test.db", buffer_pool_size=1024)
 
 
 def test_query_exception(conn_db_readonly: ConnDB) -> None:

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wrapper around upstream download-libriag.sh (same pattern as go-riagraph).
+# Wrapper around upstream download-libriag.sh.
 # Downloads prebuilt libriag into a local cache and writes CMake env flags.
 set -eu
 

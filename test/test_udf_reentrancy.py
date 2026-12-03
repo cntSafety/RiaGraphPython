@@ -14,11 +14,11 @@ if TYPE_CHECKING:
 # that query forever, so each scenario runs in its own interpreter.
 PRELUDE = """
 import sys
-import riag as lb
+import riag
 
-db = lb.Database(sys.argv[1])
-conn = lb.Connection(db)
-other = lb.Connection(db)
+db = riag.Database(sys.argv[1])
+conn = riag.Connection(db)
+other = riag.Connection(db)
 target = {target}
 
 def reenter(x: int) -> int:

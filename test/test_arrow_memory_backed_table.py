@@ -343,7 +343,7 @@ def test_arrow_memory_backed_csr_arrow_rel_table(conn_db_empty: ConnDB) -> None:
     """Test an Arrow memory-backed CSR relationship over Arrow-backed nodes."""
     conn, _ = conn_db_empty
 
-    import riag as lb
+    import riag
 
     pa = pytest.importorskip("pyarrow")
 
@@ -372,7 +372,7 @@ def test_arrow_memory_backed_csr_arrow_rel_table(conn_db_empty: ConnDB) -> None:
         indices,
         "arrow_csr_people",
         "arrow_csr_people",
-        layout=lb.ArrowRelTableLayout.CSR,
+        layout=riag.ArrowRelTableLayout.CSR,
         indptr_dataframe=indptr,
     )
 
@@ -407,7 +407,7 @@ def test_arrow_memory_backed_csr_rel_table_custom_dst_col(
     """Test Arrow CSR relationship table with a custom destination column name."""
     conn, _ = conn_db_empty
 
-    import riag as lb
+    import riag
 
     pa = pytest.importorskip("pyarrow")
 
@@ -434,7 +434,7 @@ def test_arrow_memory_backed_csr_rel_table_custom_dst_col(
         indices,
         "csr_custom_dst_people",
         "csr_custom_dst_people",
-        layout=lb.ArrowRelTableLayout.CSR,
+        layout=riag.ArrowRelTableLayout.CSR,
         indptr_dataframe=indptr,
         dst_col_name="destination",
     )

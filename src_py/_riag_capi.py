@@ -185,12 +185,9 @@ def _resolve_library_path() -> str:
     if found:
         return found
 
-    msg = (
-        "Could not find riag C API shared library. "
-        "Set RIAG_C_API_LIB_PATH or download a shared lib (e.g. run "
-        "RIAG_LIB_KIND=shared bash scripts/download_riag.sh)."
-    )
-    raise RuntimeError(msg)
+    from ._backend import missing_capi_library_message
+
+    raise RuntimeError(missing_capi_library_message())
 
 
 _dlopen_mode = getattr(ctypes, "RTLD_GLOBAL", 0) | getattr(ctypes, "RTLD_NOW", 0)
@@ -441,6 +438,12 @@ def _setup_signatures() -> None:
     _LIB.riag_value_create_json.restype = ctypes.POINTER(_RiaGValue)
     _LIB.riag_value_create_uuid.argtypes = [ctypes.c_char_p]
     _LIB.riag_value_create_uuid.restype = ctypes.POINTER(_RiaGValue)
+    _LIB.riag_value_create_decimal.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    _LIB.riag_value_create_decimal.restype = ctypes.POINTER(_RiaGValue)
     _LIB.riag_value_create_date.argtypes = [_RiaGDate]
     _LIB.riag_value_create_date.restype = ctypes.POINTER(_RiaGValue)
     _LIB.riag_value_create_timestamp.argtypes = [_RiaGTimestamp]
@@ -925,7 +928,7 @@ def _logical_type_to_str(logical_type: _RiaGLogicalType) -> str:
     return _TYPE_ID_TO_NAME.get(type_id, f"UNKNOWN({type_id})")
 
 
-_EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 
 def _out_of_range_error(type_name: str, detail: str) -> ValueError:
@@ -1080,6 +1083,35 @@ def _numpy_array_value_from_python(value: Any) -> ctypes.POINTER(_RiaGValue):
             _LIB.riag_value_destroy(ptr)
 
 
+_DECIMAL_PRECISION_LIMIT = 38  # common::DECIMAL_PRECISION_LIMIT
+
+
+def _decimal_value_from_python(value: Decimal) -> ctypes.POINTER(_RiaGValue):
+    # Same type the pybind backend infers: DECIMAL(len(digits), -exponent), with a
+    # positive exponent counting towards the precision. Unlike pybind, the precision
+    # is never below the scale (Decimal("0.05") is DECIMAL(2, 2), not DECIMAL(1, 2)).
+    if not value.is_finite():
+        msg = f"Cannot bind non-finite Decimal {value} as a DECIMAL parameter"
+        raise ValueError(msg)
+    sign_digits_exponent = value.as_tuple()
+    exponent = int(sign_digits_exponent.exponent)
+    precision = len(sign_digits_exponent.digits)
+    if exponent > 0:
+        precision += exponent
+        exponent = 0
+    scale = -exponent
+    precision = max(precision, scale, 1)
+    if precision > _DECIMAL_PRECISION_LIMIT:
+        msg = (
+            f"Decimal precision cannot be greater than {_DECIMAL_PRECISION_LIMIT} "
+            "(positive exponents contribute to precision)"
+        )
+        raise ValueError(msg)
+    return _LIB.riag_value_create_decimal(
+        format(value, "f").encode("utf-8"), precision, scale
+    )
+
+
 def _value_from_python(value: Any) -> ctypes.POINTER(_RiaGValue):
     if value is None:
         return _LIB.riag_value_create_null()
@@ -1098,7 +1130,12 @@ def _value_from_python(value: Any) -> ctypes.POINTER(_RiaGValue):
             return _LIB.riag_value_create_int16(value)
         if -(1 << 31) <= value <= (1 << 31) - 1:
             return _LIB.riag_value_create_int32(value)
-        return _LIB.riag_value_create_int64(value)
+        if -(1 << 63) <= value <= (1 << 63) - 1:
+            return _LIB.riag_value_create_int64(value)
+        # ctypes would silently wrap the value modulo 2**64 (2**70 became 0); the
+        # pybind backend rejects it too (its int64 cast fails).
+        msg = f"Integer parameter {value} is outside the INT64 range"
+        raise OverflowError(msg)
     if isinstance(value, float):
         return _LIB.riag_value_create_double(value)
     if isinstance(value, str):
@@ -1108,6 +1145,8 @@ def _value_from_python(value: Any) -> ctypes.POINTER(_RiaGValue):
         return _LIB.riag_value_create_string(encoded.encode("utf-8"))
     if isinstance(value, uuid.UUID):
         return _LIB.riag_value_create_uuid(str(value).encode("utf-8"))
+    if isinstance(value, Decimal):
+        return _decimal_value_from_python(value)
     if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
         epoch = dt.date(1970, 1, 1)
         days = (value - epoch).days
@@ -1116,7 +1155,7 @@ def _value_from_python(value: Any) -> ctypes.POINTER(_RiaGValue):
         if value.tzinfo is not None:
             micros = int(value.timestamp() * 1_000_000)
             return _LIB.riag_value_create_timestamp_tz(_RiaGTimestamp(value=micros))
-        micros = int(value.replace(tzinfo=dt.timezone.utc).timestamp() * 1_000_000)
+        micros = int(value.replace(tzinfo=dt.UTC).timestamp() * 1_000_000)
         return _LIB.riag_value_create_timestamp(_RiaGTimestamp(value=micros))
     if isinstance(value, dt.timedelta):
         total_seconds = value.days * 86400 + value.seconds
@@ -1838,7 +1877,9 @@ class QueryResult:
                 try:
                     return dt.date(1970, 1, 1) + dt.timedelta(days=int(out.days))
                 except (OverflowError, ValueError) as exc:
-                    raise _out_of_range_error("DATE", self._render_value(value)) from exc
+                    raise _out_of_range_error(
+                        "DATE", self._render_value(value)
+                    ) from exc
             if type_id == _RIAG_TIMESTAMP:
                 out = _RiaGTimestamp()
                 _check_state(

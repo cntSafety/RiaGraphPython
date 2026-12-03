@@ -4,10 +4,13 @@ import builtins
 import json
 from typing import TYPE_CHECKING
 
+import pytest
+
 if TYPE_CHECKING:
     from type_aliases import ConnDB
 
 
+@pytest.mark.requires_extension("json")
 def test_to_json_string_param_roundtrip(conn_db_empty: ConnDB) -> None:
     """to_json() with a JSON string parameter should store the parsed object, not a string literal."""
     conn, _ = conn_db_empty
@@ -85,6 +88,7 @@ def test_to_json_python_param_with_empty_nested_list(conn_db_empty: ConnDB) -> N
     assert response_data == data
 
 
+@pytest.mark.requires_extension("json")
 def test_to_json_python_param_with_mixed_nested_list(conn_db_empty: ConnDB) -> None:
     conn, _ = conn_db_empty
     conn.execute("""
@@ -201,6 +205,7 @@ def test_get_as_df_json_empty_result(conn_db_empty: ConnDB) -> None:
     assert str(df["data"].dtype) == "object"
 
 
+@pytest.mark.requires_extension("json")
 def test_get_as_df_json_extract(conn_db_empty: ConnDB) -> None:
     """json_extract() produces a scalar JSON result that converts via get_as_df()."""
     conn, _ = conn_db_empty
@@ -223,6 +228,7 @@ def test_get_as_df_json_extract(conn_db_empty: ConnDB) -> None:
     assert json.loads(val) == {"first": "Alice", "last": "Smith"}
 
 
+@pytest.mark.requires_extension("json")
 def test_get_as_df_json_list(conn_db_empty: ConnDB) -> None:
     """JSON[] (LIST of JSON) columns keep their existing pandas behavior."""
     conn, _ = conn_db_empty

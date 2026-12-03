@@ -15,10 +15,10 @@ import pyarrow as pa
 
 python_build_dir = Path(__file__).parent.parent / "build"
 try:
-    import riag as lb
+    import riag
 except ModuleNotFoundError:
     sys.path.append(str(python_build_dir))
-    import riag as lb
+    import riag
 
 
 def parse_args() -> argparse.Namespace:
@@ -139,7 +139,7 @@ def build_large_arrow_table(
 
 
 def measure_query_once(
-    conn: lb.Connection, query: str
+    conn: riag.Connection, query: str
 ) -> tuple[float, int, int, float, float]:
     samples: list[float] = []
     stop_event = threading.Event()
@@ -188,7 +188,7 @@ def main() -> int:
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if not db_path_value:
         temp_dir = tempfile.TemporaryDirectory(prefix="riagraph_arrow_bench_")
-        db_path_value = str(Path(temp_dir.name) / "bench.lbdb")
+        db_path_value = str(Path(temp_dir.name) / "bench.riag")
 
     print(
         f"Building Arrow table (target ~{args.target_gb:.2f} GiB)... and {args.threads} query threads"
@@ -204,10 +204,10 @@ def main() -> int:
         f"Built table with {table.num_rows:,} rows, {table.nbytes / (1024**3):.2f} GiB in {build_secs:.2f}s"
     )
 
-    db = lb.Database(
+    db = riag.Database(
         database_path=db_path_value, buffer_pool_size=256 * 1024 * 1024, read_only=False
     )
-    conn = lb.Connection(db, num_threads=args.threads)
+    conn = riag.Connection(db, num_threads=args.threads)
 
     table_name = "arrow_cpu_bench"
     using_arrow_memory_table = hasattr(conn._connection, "create_arrow_table")

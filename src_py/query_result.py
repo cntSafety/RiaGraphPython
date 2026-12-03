@@ -1,17 +1,17 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from .constants import DST, ID, LABEL, NODES, RELS, SRC
 from .torch_geometric_result_converter import TorchGeometricResultConverter
 from .types import Type
 
 if TYPE_CHECKING:
-    import sys
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from types import TracebackType
-    from typing import Any
+    from typing import Any, Self
 
     import networkx as nx
     import pandas as pd
@@ -19,10 +19,28 @@ if TYPE_CHECKING:
     import pyarrow as pa
     import torch_geometric.data as geo
 
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
+_Method = TypeVar("_Method", bound="Callable[..., Any]")
+
+
+def _reads_result(method: _Method) -> _Method:
+    """
+    Count the call as a read of the result, so that closing its connection or database waits for it.
+
+    Closing destroys the native result; a read on another thread must not be left using it.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: QueryResult, *args: Any, **kwargs: Any) -> Any:
+        self.check_for_query_result_close()
+        connection = self.connection
+        connection._begin_result_read()
+        try:
+            self.check_for_query_result_close()
+            return method(self, *args, **kwargs)
+        finally:
+            connection._end_result_read()
+
+    return cast("_Method", wrapper)
 
 
 class QueryResult:
@@ -42,6 +60,7 @@ class QueryResult:
         self.connection = connection
         self._query_result = query_result
         self.is_closed = False
+        self._closed_message = "Query result is closed"
         self.as_dict = False
 
     def __enter__(self) -> Self:
@@ -67,6 +86,7 @@ class QueryResult:
 
         raise StopIteration
 
+    @_reads_result
     def has_next(self) -> bool:
         """
         Check if there are more rows in the query result.
@@ -79,6 +99,7 @@ class QueryResult:
         self.check_for_query_result_close()
         return self._query_result.hasNext()
 
+    @_reads_result
     def get_next(self) -> list[Any] | dict[str, Any]:
         """
         Get the next row in the query result.
@@ -125,19 +146,26 @@ class QueryResult:
 
     def close(self) -> None:
         """Close the query result."""
+        self._close("Query result is closed")
+
+    def _close(self, message: str) -> None:
+        """Close the query result; later calls on it raise ``message``."""
         if self.is_closed:
             return
 
+        # The native result of a database that is already closed is gone, and
+        # a C-API one must not be destroyed a second time.
+        native_closed = (
+            self.connection is not None and self.connection.database._native_closed
+        )
         # Allows the connection to be garbage collected if the query result
         # is closed manually by the user.
-        parent_db_closed = (
-            self.connection is not None and self.connection.database.is_closed
-        )
         if self.connection is not None:
             self.connection._unregister_query_result(self)
-        if not parent_db_closed:
+        if not native_closed:
             self._query_result.close()
         self.connection = None
+        self._closed_message = message
         self.is_closed = True
 
     def check_for_query_result_close(self) -> None:
@@ -151,8 +179,7 @@ class QueryResult:
 
         """
         if self.is_closed:
-            msg = "Query result is closed"
-            raise RuntimeError(msg)
+            raise RuntimeError(self._closed_message)
 
         if self.connection is None:
             msg = "Query result is closed"
@@ -166,6 +193,7 @@ class QueryResult:
             msg = "the parent connection is closed"
             raise RuntimeError(msg)
 
+    @_reads_result
     def get_as_df(self) -> pd.DataFrame:
         """
         Get the query result as a Pandas DataFrame.
@@ -209,6 +237,7 @@ class QueryResult:
             data=self.get_as_arrow(chunk_size=-1, fallbackExtensionTypes=True),
         )
 
+    @_reads_result
     def get_as_arrow(
         self, chunk_size: int | None = None, *, fallbackExtensionTypes: bool = False
     ) -> pa.Table:
@@ -251,6 +280,7 @@ class QueryResult:
 
         return self._query_result.getAsArrow(chunk_size, fallbackExtensionTypes)
 
+    @_reads_result
     def get_column_data_types(self) -> list[str]:
         """
         Get the data types of the columns in the query result.
@@ -264,6 +294,7 @@ class QueryResult:
         self.check_for_query_result_close()
         return self._query_result.getColumnDataTypes()
 
+    @_reads_result
     def get_column_names(self) -> list[str]:
         """
         Get the names of the columns in the query result.
@@ -277,6 +308,7 @@ class QueryResult:
         self.check_for_query_result_close()
         return self._query_result.getColumnNames()
 
+    @_reads_result
     def get_schema(self) -> dict[str, str]:
         """
         Get the column schema of the query result.
@@ -296,6 +328,7 @@ class QueryResult:
             )
         )
 
+    @_reads_result
     def reset_iterator(self) -> None:
         """Reset the iterator of the query result."""
         self.check_for_query_result_close()
@@ -465,6 +498,7 @@ class QueryResult:
         converter = TorchGeometricResultConverter(self)
         return converter.get_as_torch_geometric()
 
+    @_reads_result
     def get_execution_time(self) -> int:
         """
         Get the time in ms which was required for executing the query.
@@ -478,6 +512,7 @@ class QueryResult:
         self.check_for_query_result_close()
         return self._query_result.getExecutionTime()
 
+    @_reads_result
     def get_compiling_time(self) -> int:
         """
         Get the time in ms which was required for compiling the query.
@@ -491,6 +526,7 @@ class QueryResult:
         self.check_for_query_result_close()
         return self._query_result.getCompilingTime()
 
+    @_reads_result
     def get_num_tuples(self) -> int:
         """
         Get the number of tuples which the query returned.
@@ -551,6 +587,7 @@ class ArrowQueryResult(QueryResult):
             chunk_size, fallbackExtensionTypes=fallbackExtensionTypes
         )
 
+    @_reads_result
     def csr(self) -> CSRResult:
         """
         Get native CSR arrays from an Arrow query result.

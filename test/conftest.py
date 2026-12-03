@@ -12,10 +12,10 @@ from riag_test_paths import DATASET_ROOT, RIAG_ROOT
 
 python_build_dir = Path(__file__).parent.parent / "build"
 try:
-    import riag as lb
+    import riag
 except ModuleNotFoundError:
     sys.path.append(str(python_build_dir))
-    import riag as lb
+    import riag
 
 if TYPE_CHECKING:
     from type_aliases import ConnDB
@@ -27,9 +27,113 @@ _USING_CAPI_BACKEND: bool | None = None
 def _using_capi_backend() -> bool:
     global _USING_CAPI_BACKEND
     if _USING_CAPI_BACKEND is None:
-        db = lb.Database(":memory:", lazy_init=True)
+        db = riag.Database(":memory:", lazy_init=True)
         _USING_CAPI_BACKEND = not db._use_pybind_backend
     return _USING_CAPI_BACKEND
+
+
+# Probe outcome per extension: ("ok", ""), ("unavailable", reason) or ("broken", reason).
+_EXTENSION_PROBE_CACHE: dict[str, tuple[str, str]] = {}
+
+# Runs in a fresh interpreter. In-process, INSTALL segfaults on Linux with the
+# released libriag.so once a library that loads the system libstdc++.so.6 (pyarrow,
+# pandas, torch) has been imported: libriag.so links libstdc++ statically and exports
+# its symbols, and the two runtimes' locale state collide in std::regex while httplib
+# builds the download client. That is an engine packaging bug; the probe must not
+# take the whole test run down with it.
+_EXTENSION_PROBE_SCRIPT = """
+import json, sys
+import riag
+
+name, pool, max_db = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+db = riag.Database(":memory:", buffer_pool_size=pool, max_db_size=max_db)
+conn = riag.Connection(db)
+try:
+    conn.execute(f"INSTALL {name};")
+    outcome = {"installed": True}
+except RuntimeError as install_error:
+    outcome = {"install_error": str(install_error)}
+    try:
+        conn.execute(f"LOAD {name};")
+        outcome["loaded"] = True  # already installed locally
+    except RuntimeError:
+        pass
+conn.close()
+db.close()
+print(json.dumps(outcome))
+"""
+
+
+def _is_extension_download_failure(message: str) -> bool:
+    """Return True if an INSTALL error is a download/IO failure (not a logic error)."""
+    return "Failed to download extension" in message or message.startswith(
+        "IO exception: HTTP"
+    )
+
+
+def _probe_extension(name: str) -> tuple[str, str]:
+    """
+    Find out once per process whether extension ``name`` can be installed.
+
+    Returns ``("ok", "")`` when ``INSTALL`` (or, after a failed download, ``LOAD`` of an
+    already-installed copy) works, ``("unavailable", reason)`` when only the download
+    failed, and ``("broken", reason)`` for any other failure, including a crash of the
+    probe itself. The database is sized like the other fixtures: the default
+    max_db_size reserves an 8 TiB mmap, which CI runners refuse.
+    """
+    if name in _EXTENSION_PROBE_CACHE:
+        return _EXTENSION_PROBE_CACHE[name]
+
+    import json
+    import subprocess
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXTENSION_PROBE_SCRIPT,
+            name,
+            str(_POOL_SIZE_),
+            str(_MAX_DB_SIZE_),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = " ".join(proc.stderr.split()[-60:])
+        outcome = ("broken", f"probe exited with {proc.returncode}: {tail}")
+    else:
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        message = result.get("install_error", "")
+        if result.get("installed") or result.get("loaded"):
+            outcome = ("ok", "")
+        elif _is_extension_download_failure(message):
+            outcome = ("unavailable", message)
+        else:
+            outcome = ("broken", message)
+
+    _EXTENSION_PROBE_CACHE[name] = outcome
+    return outcome
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "requires_extension(name): skip the test when the named engine extension "
+        "cannot be downloaded/installed (e.g. the extension server is unreachable)",
+    )
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    for marker in item.iter_markers(name="requires_extension"):
+        for name in marker.args:
+            status, reason = _probe_extension(name)
+            if status == "unavailable":
+                pytest.skip(f"extension '{name}' is not available: {reason}")
+            if status == "broken":
+                pytest.fail(f"extension '{name}' could not be installed: {reason}")
 
 
 def pytest_collection_modifyitems(
@@ -45,7 +149,7 @@ def pytest_collection_modifyitems(
             item.add_marker(pytest.mark.xfail(reason=reason, strict=True, run=False))
 
 
-def init_npy(conn: lb.Connection) -> None:
+def init_npy(conn: riag.Connection) -> None:
     conn.execute("""
         CREATE NODE TABLE npyoned (
           i64 INT64,
@@ -86,7 +190,7 @@ def init_npy(conn: lb.Connection) -> None:
         """)
 
 
-def init_tensor(conn: lb.Connection) -> None:
+def init_tensor(conn: riag.Connection) -> None:
     conn.execute("""
         CREATE NODE TABLE tensor (
           ID INT64,
@@ -102,7 +206,7 @@ def init_tensor(conn: lb.Connection) -> None:
     )
 
 
-def init_long_str(conn: lb.Connection) -> None:
+def init_long_str(conn: riag.Connection) -> None:
     conn.execute(
         "CREATE NODE TABLE personLongString (name STRING, spouse STRING, PRIMARY KEY(name))"
     )
@@ -122,7 +226,20 @@ data_file_pattern = "|".join(data_file_extentions)
 data_file_regex = re.compile(rf'"([^"]+\.({data_file_pattern}))"', re.IGNORECASE)
 
 
-def init_tinysnb(conn: lb.Connection) -> None:
+def _rewrite_data_paths(line: str, base_dir: Path) -> str:
+    """
+    Prefix every quoted data file in ``line`` with ``base_dir``.
+
+    The directory is spliced in through a replacement function (so backslashes
+    or other regex-template characters in the path are never interpreted) and
+    rendered with forward slashes, because riag's Cypher parser does not accept
+    Windows path separators.
+    """
+    prefix = base_dir.as_posix()
+    return data_file_regex.sub(lambda m: f'"{prefix}/{m.group(1)}"', line)
+
+
+def init_tinysnb(conn: riag.Connection) -> None:
     tinysnb_path = (DATASET_ROOT / "tinysnb").resolve()
 
     schema_path = tinysnb_path / "schema.cypher"
@@ -138,13 +255,13 @@ def init_tinysnb(conn: lb.Connection) -> None:
             line = line.strip()
 
             # handle multiple file paths in one COPY statement
-            line = data_file_regex.sub(f'"{tinysnb_path}/\\1"', line)
+            line = _rewrite_data_paths(line, tinysnb_path)
 
             if line:
                 conn.execute(line)
 
 
-def init_demo(conn: lb.Connection) -> None:
+def init_demo(conn: riag.Connection) -> None:
     demodb_path = (DATASET_ROOT / "demo-db" / "csv").resolve()
 
     schema_path = demodb_path / "schema.cypher"
@@ -160,13 +277,13 @@ def init_demo(conn: lb.Connection) -> None:
             line = line.strip()
 
             # handle multiple file paths in one COPY statement
-            line = data_file_regex.sub(f'"{demodb_path}/\\1"', line)
+            line = _rewrite_data_paths(line, demodb_path)
 
             if line:
                 conn.execute(line)
 
 
-def init_movie_serial(conn: lb.Connection) -> None:
+def init_movie_serial(conn: riag.Connection) -> None:
     conn.execute("""
         CREATE NODE TABLE moviesSerial (
           ID SERIAL,
@@ -188,7 +305,7 @@ _MAX_DB_SIZE_: int = 1 << 30
 
 def get_db_file_path(tmp_path: Path) -> Path:
     """Return the path to the database file."""
-    return tmp_path / "db.lbdb"
+    return tmp_path / "db.riag"
 
 
 def init_db(path: Path) -> Path:
@@ -212,7 +329,7 @@ def init_db(path: Path) -> Path:
 
 
 _READONLY_CONN_DB_: ConnDB | None = None
-_READONLY_ASYNC_CONNECTION_: lb.AsyncConnection | None = None
+_READONLY_ASYNC_CONNECTION_: riag.AsyncConnection | None = None
 
 
 def _close_cached_readonly_state() -> None:
@@ -231,13 +348,13 @@ def _close_cached_readonly_state() -> None:
 
 def create_conn_db(path: Path, *, read_only: bool) -> ConnDB:
     """Return a new connection and database."""
-    db = lb.Database(
+    db = riag.Database(
         path,
         buffer_pool_size=_POOL_SIZE_,
         read_only=read_only,
         max_db_size=_MAX_DB_SIZE_,
     )
-    conn = lb.Connection(db, num_threads=4)
+    conn = riag.Connection(db, num_threads=4)
     return conn, db
 
 
@@ -262,11 +379,11 @@ def conn_db_readwrite(tmp_path: Path) -> ConnDB:
 
 
 @pytest.fixture
-def async_connection_readonly(tmp_path: Path) -> lb.AsyncConnection:
+def async_connection_readonly(tmp_path: Path) -> riag.AsyncConnection:
     """Return a read-only async connection."""
     conn, db = create_conn_db(init_db(tmp_path), read_only=True)
     conn.close()
-    async_conn = lb.AsyncConnection(db, max_threads_per_query=4)
+    async_conn = riag.AsyncConnection(db, max_threads_per_query=4)
     try:
         yield async_conn
     finally:
@@ -275,11 +392,11 @@ def async_connection_readonly(tmp_path: Path) -> lb.AsyncConnection:
 
 
 @pytest.fixture
-def async_connection_readwrite(tmp_path: Path) -> lb.AsyncConnection:
+def async_connection_readwrite(tmp_path: Path) -> riag.AsyncConnection:
     """Return a writeable async connection."""
     conn, db = create_conn_db(init_db(tmp_path), read_only=False)
     conn.close()
-    async_conn = lb.AsyncConnection(db, max_threads_per_query=4)
+    async_conn = riag.AsyncConnection(db, max_threads_per_query=4)
     try:
         yield async_conn
     finally:
@@ -307,13 +424,13 @@ def max_db_size() -> int:
 @pytest.fixture
 def conn_db_in_mem() -> ConnDB:
     """Return a new in-memory connection and database."""
-    db = lb.Database(
+    db = riag.Database(
         database_path=":memory:",
         buffer_pool_size=_POOL_SIZE_,
         read_only=False,
         max_db_size=_MAX_DB_SIZE_,
     )
-    conn = lb.Connection(db, num_threads=4)
+    conn = riag.Connection(db, num_threads=4)
     try:
         yield conn, db
     finally:

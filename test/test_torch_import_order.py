@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 
-def test_import_riagraph_before_torch_does_not_crash() -> None:
+def test_import_riag_before_torch_does_not_crash() -> None:
     completed = subprocess.run(
         [sys.executable, "-c", "import riag; import torch"],
         capture_output=True,

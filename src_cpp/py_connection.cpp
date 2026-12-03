@@ -1,8 +1,18 @@
 #include "include/py_connection.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <utility>
+
+#ifndef _WIN32
+#include <csignal>
+#include <thread>
+#endif
+
+#if PY_VERSION_HEX < 0x030D0000
+#define Py_IsFinalizing _Py_IsFinalizing
+#endif
 
 #include "cached_import/py_cached_import.h"
 #include "common/constants.h"
@@ -36,6 +46,7 @@ void PyConnection::initialize(py::handle& m) {
         .def("query", &PyConnection::query, py::arg("statement"))
         .def("query_as_arrow", &PyConnection::queryAsArrow, py::arg("statement"),
             py::arg("chunk_size"))
+        // Both release the GIL themselves, once they have marked the connection in use.
         .def("set_max_threads_for_exec", &PyConnection::setMaxNumThreadForExec,
             py::arg("num_threads"))
         .def("prepare", &PyConnection::prepare, py::arg("query"),
@@ -145,6 +156,7 @@ PyConnection::PyConnection(PyDatabase* pyDatabase, uint64_t numThreads) {
     }
     state = std::make_shared<PyConnectionState>();
     state->database = pyDatabase->state;
+    state->database->connections.add(state);
     auto& database = state->database->ref();
     state->storageDriver = std::make_unique<riag::main::StorageDriver>(&database);
     state->conn = std::make_unique<Connection>(&database);
@@ -173,7 +185,12 @@ PyConnectionState& PyConnection::refState() const {
 }
 
 void PyConnection::setQueryTimeout(uint64_t timeoutInMS) {
-    refState().ref().setQueryTimeOut(timeoutInMS);
+    auto& stateRef = refState();
+    auto keepAlive = state;
+    PyConnectionCall call(stateRef);
+    // The engine applies the setting under the lock a running query holds.
+    py::gil_scoped_release release;
+    stateRef.ref().setQueryTimeOut(timeoutInMS);
 }
 
 void PyConnection::interrupt() {
@@ -183,6 +200,123 @@ void PyConnection::interrupt() {
 static std::unordered_map<std::string, std::unique_ptr<Value>> transformPythonParameters(
     const py::dict& params, Connection* conn);
 
+namespace {
+
+// Python runs its SIGINT handler only between bytecodes, so not while the main thread waits in
+// the engine. During such a wait, SIGINT interrupts the connection's query and then calls
+// Python's handler. This is only done on the main thread while Python's default handler
+// (KeyboardInterrupt) is active, so custom handlers keep their behaviour. Only query(),
+// execute() and query_as_arrow() install it.
+//
+// target is set before the handler is installed and cleared after the previous one is
+// restored, so a SIGINT in between reaches Python's handler, as without this guard. A signal
+// mask would not help: masks are per thread, and a process-directed SIGINT runs the handler on
+// whichever thread does not block it. The statics are per process; this single-phase-init
+// module cannot be imported into subinterpreters.
+class SigintInterruptsQuery {
+public:
+    explicit SigintInterruptsQuery([[maybe_unused]] main::ClientContext* context) {
+#ifndef _WIN32
+        if (target.load() != nullptr || !onMainThreadWithDefaultHandler()) {
+            return;
+        }
+        if (sigaction(SIGINT, nullptr, &previous) != 0) {
+            return;
+        }
+        struct sigaction action {};
+        action.sa_sigaction = handle;
+        action.sa_flags = SA_SIGINFO | (previous.sa_flags & SA_ONSTACK);
+        sigemptyset(&action.sa_mask);
+        received = false;
+        target = context;
+        installed = sigaction(SIGINT, &action, nullptr) == 0;
+        if (!installed) {
+            target = nullptr;
+        }
+#endif
+    }
+
+    ~SigintInterruptsQuery() {
+#ifndef _WIN32
+        if (installed) {
+            sigaction(SIGINT, &previous, nullptr);
+            target.store(nullptr, std::memory_order_seq_cst);
+            // The caller may release the context once this returns, so wait for every handler on
+            // another thread that has counted itself in; one that counts in later sees nullptr. A
+            // handler on this thread runs to completion before the loop resumes.
+            while (handlersInFlight.load(std::memory_order_seq_cst) != 0) {
+                std::this_thread::yield();
+            }
+        }
+#endif
+    }
+
+    // Call with the GIL held once the query has returned.
+    void raiseIfInterrupted() const {
+#ifndef _WIN32
+        if (installed && received && PyErr_CheckSignals() != 0) {
+            throw py::error_already_set();
+        }
+#endif
+    }
+
+private:
+#ifndef _WIN32
+    static bool onMainThreadWithDefaultHandler() {
+        // The check must never fail a query, e.g. once imports stop working at shutdown.
+        try {
+            auto mainThread = importCache->threading.main_thread()();
+            if (mainThread.attr("ident").cast<unsigned long>() != PyThread_get_thread_ident()) {
+                return false;
+            }
+            auto& signal = importCache->signal;
+            return signal.getsignal()(signal.sigint()).is(signal.default_int_handler());
+        } catch (py::error_already_set& e) {
+            if (!Py_IsFinalizing()) {
+                e.discard_as_unraisable("checking the SIGINT handler before a query");
+            }
+            return false;
+        }
+    }
+
+    // Runs in signal context, so it may only use async-signal-safe operations: lock-free atomics
+    // and Python's own handler, which is written for signal context. ClientContext::interrupt()
+    // is a store to an std::atomic<bool> in the engine and must stay one.
+    //
+    // The handler counts itself in before loading target, and the destructor clears target before
+    // reading the count: either the destructor waits for the handler or the handler sees nullptr.
+    // Both sides store one atomic and then load the other, which needs seq_cst; acquire/release
+    // would let both miss. received and previous are also used before counting out, so the wait
+    // covers them; Python's handler is called outside the count, so the wait never depends on it.
+    static void handle(int signum, siginfo_t* info, void* ucontext) {
+        handlersInFlight.fetch_add(1, std::memory_order_seq_cst);
+        if (auto* context = target.load(std::memory_order_seq_cst)) {
+            context->interrupt();
+        }
+        received = true;
+        const auto chained = previous;
+        handlersInFlight.fetch_sub(1, std::memory_order_seq_cst);
+        // Python's handler only records the signal; KeyboardInterrupt is raised later.
+        if (chained.sa_flags & SA_SIGINFO) {
+            chained.sa_sigaction(signum, info, ucontext);
+        } else if (chained.sa_handler != SIG_DFL && chained.sa_handler != SIG_IGN) {
+            chained.sa_handler(signum);
+        }
+    }
+
+    static inline std::atomic<main::ClientContext*> target{nullptr};
+    static inline std::atomic<bool> received{false};
+    static inline std::atomic<int> handlersInFlight{0};
+    static_assert(std::atomic<main::ClientContext*>::is_always_lock_free);
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<int>::is_always_lock_free);
+    static inline struct sigaction previous {};
+    bool installed = false;
+#endif
+};
+
+} // namespace
+
 std::unique_ptr<PyQueryResult> PyConnection::execute(PyPreparedStatement* preparedStatement,
     const py::dict& params) {
     auto& stateRef = refState();
@@ -190,40 +324,65 @@ std::unique_ptr<PyQueryResult> PyConnection::execute(PyPreparedStatement* prepar
         throw RuntimeException("Prepared statement is closed.");
     }
     auto parameters = transformPythonParameters(params, &stateRef.ref());
+    // Keeps the ClientContext alive past the guard, even if another thread closes this
+    // connection while the GIL is released.
+    auto keepAlive = state;
+    auto keepStatement = preparedStatement->state;
+    auto& statement = keepStatement->ref();
+    PyConnectionCall call(stateRef);
+    // The statement may come from another connection; its database must stay open too.
+    PyConnectionCall statementCall(*keepStatement->connection);
+    SigintInterruptsQuery sigint(stateRef.ref().getClientContext());
     py::gil_scoped_release release;
-    auto queryResult =
-        stateRef.ref().executeWithParams(&preparedStatement->state->ref(), std::move(parameters));
+    auto queryResult = stateRef.ref().executeWithParams(&statement, std::move(parameters));
     py::gil_scoped_acquire acquire;
-    return checkAndWrapQueryResult(queryResult, state);
+    sigint.raiseIfInterrupted();
+    return checkAndWrapQueryResult(queryResult, keepAlive);
 }
 
 std::unique_ptr<PyQueryResult> PyConnection::query(const std::string& statement) {
     auto& stateRef = refState();
+    auto keepAlive = state;
+    PyConnectionCall call(stateRef);
+    SigintInterruptsQuery sigint(stateRef.ref().getClientContext());
     py::gil_scoped_release release;
     auto queryResult = stateRef.ref().query(statement);
     py::gil_scoped_acquire acquire;
-    return checkAndWrapQueryResult(queryResult, state);
+    sigint.raiseIfInterrupted();
+    return checkAndWrapQueryResult(queryResult, keepAlive);
 }
 
 std::unique_ptr<PyQueryResult> PyConnection::queryAsArrow(const std::string& statement,
     int64_t chunkSize) {
     auto& stateRef = refState();
+    auto keepAlive = state;
+    PyConnectionCall call(stateRef);
+    SigintInterruptsQuery sigint(stateRef.ref().getClientContext());
     py::gil_scoped_release release;
     auto queryResult = stateRef.ref().queryAsArrow(statement, chunkSize);
     py::gil_scoped_acquire acquire;
-    return checkAndWrapQueryResult(queryResult, state);
+    sigint.raiseIfInterrupted();
+    return checkAndWrapQueryResult(queryResult, keepAlive);
 }
 
 void PyConnection::setMaxNumThreadForExec(uint64_t numThreads) {
-    refState().ref().setMaxNumThreadForExec(numThreads);
+    auto& stateRef = refState();
+    auto keepAlive = state;
+    PyConnectionCall call(stateRef);
+    // The engine applies the setting under the lock a running query holds.
+    py::gil_scoped_release release;
+    stateRef.ref().setMaxNumThreadForExec(numThreads);
 }
 
+// Not guarded by SigintInterruptsQuery: a Ctrl-C while the statement compiles takes effect when
+// prepare() returns.
 PyPreparedStatement PyConnection::prepare(const std::string& query, const py::dict& parameters) {
     auto& stateRef = refState();
     auto params = transformPythonParameters(parameters, &stateRef.ref());
     auto preparedStatement = stateRef.ref().prepareWithParams(query, std::move(params));
     PyPreparedStatement pyPreparedStatement;
     pyPreparedStatement.state = std::make_shared<PyPreparedStatementState>();
+    stateRef.preparedStatements.add(pyPreparedStatement.state);
     pyPreparedStatement.state->connection = state;
     pyPreparedStatement.state->preparedStatement = std::move(preparedStatement);
     return pyPreparedStatement;
@@ -480,6 +639,8 @@ static LogicalType pyLogicalType(const py::handle& val) {
             precision += exponent;
             exponent = 0;
         }
+        // Decimal("0.05") has one digit but scale 2: DECIMAL(1, 2) is not a valid type.
+        precision = std::max<size_t>({precision, static_cast<size_t>(-exponent), 1});
         if (precision > common::DECIMAL_PRECISION_LIMIT) {
             throw common::NotImplementedException(
                 std::format("Decimal precision cannot be greater than {}"
@@ -508,14 +669,14 @@ static LogicalType pyLogicalType(const py::handle& val) {
             LogicalType resultKey, resultValue;
             if (!LogicalTypeUtils::tryGetMaxLogicalType(childKeyType, curChildKeyType, resultKey)) {
                 throw RuntimeException(
-                    std::format("Cannot convert Python object to RiaG value : {}  is "
+                    std::format("Cannot convert Python object to RiaGraph value : {}  is "
                                 "incompatible with {}",
                         childKeyType.toString(), curChildKeyType.toString()));
             }
             if (!LogicalTypeUtils::tryGetMaxLogicalType(childValueType, curChildValueType,
                     resultValue)) {
                 throw RuntimeException(
-                    std::format("Cannot convert Python object to RiaG value : {}  is incompatible "
+                    std::format("Cannot convert Python object to RiaGraph value : {}  is incompatible "
                                 "with {}",
                         childValueType.toString(), curChildValueType.toString()));
             }
@@ -537,7 +698,7 @@ static LogicalType pyLogicalType(const py::handle& val) {
             LogicalType result;
             if (!LogicalTypeUtils::tryGetMaxLogicalType(childType, curChildType, result)) {
                 throw RuntimeException(
-                    std::format("Cannot convert Python object to RiaG value : {}  is "
+                    std::format("Cannot convert Python object to RiaGraph value : {}  is "
                                 "incompatible with {}",
                         childType.toString(), curChildType.toString()));
             }
@@ -652,7 +813,7 @@ static LogicalType pyLogicalTypeFromParameter(const py::handle& val) {
             LogicalType result;
             if (!LogicalTypeUtils::tryGetMaxLogicalType(childType, curChildType, result)) {
                 throw RuntimeException(
-                    std::format("Cannot convert Python object to RiaG value : {}  is "
+                    std::format("Cannot convert Python object to RiaGraph value : {}  is "
                                 "incompatible with {}",
                         childType.toString(), curChildType.toString()));
             }
@@ -786,7 +947,11 @@ Value PyConnection::transformPythonValueAs(const py::handle& val, const LogicalT
     case LogicalTypeID::FLOAT:
         return Value(py::cast<py::float_>(val).cast<float>());
     case LogicalTypeID::DECIMAL: {
-        auto str = py::cast<std::string>(py::str(val));
+        // Fixed-point text for Decimal: str(Decimal("1E+3")) is "1E+3", which decimalCast
+        // rejects. Other objects (e.g. a str bound to a DECIMAL type) keep str().
+        auto str = py::isinstance(val, importCache->decimal.Decimal()) ?
+                       py::cast<std::string>(val.attr("__format__")("f")) :
+                       py::cast<std::string>(py::str(val));
         int128_t result = 0;
         function::decimalCast(str.c_str(), str.size(), result, type);
         auto val = Value::createDefaultValue(type);
@@ -998,6 +1163,7 @@ std::unique_ptr<PyQueryResult> PyConnection::checkAndWrapQueryResult(
     }
     auto pyQueryResult = std::make_unique<PyQueryResult>();
     pyQueryResult->state = std::make_shared<PyQueryResultState>();
+    state->queryResults.add(pyQueryResult->state);
     pyQueryResult->state->connection = std::move(state);
     pyQueryResult->state->owned = std::move(queryResult);
     return pyQueryResult;

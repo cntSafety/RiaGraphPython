@@ -1,15 +1,44 @@
+# This table is what PyPI shows for `riagraph`. The release sdist
+# (scripts/pip-package/package_tar.py in RiaGraph) copies this file, README.md
+# and LICENSE into its root and sets `version` from the engine's CMakeLists.txt.
+# PyPI is public, so every URL names a public repository, never a ...Dev one.
+# The CPython range matches CIBW_BUILD in RiaGraph's package-python.yml; change
+# both together. 3.10 is past its end of life (RiaGraphDev#251).
 [project]
 name = "riagraph"
-description = "Highly scalable, extremely fast, easy-to-use embeddable graph database"
+description = "Embedded property graph database with Cypher, built for query speed and reliability"
 readme = "README.md"
-license = { text = "MIT" }
-keywords = ["graph", "database"]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "The RiaGraph Contributors" }]
+keywords = ["graph", "database", "graph-database", "cypher", "embedded", "property-graph"]
 version = "0.0.1"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11"
+classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+    "Typing :: Typed",
+]
 
 [project.urls]
-Homepage = "https://github.com/cntSafety/RiaGraph"
-Repository = "https://github.com/cntSafety/RiaGraphPython"
+Homepage = "https://graph.RiaCore.tech/"
+Documentation = "https://github.com/cntSafety/RiaGraph/tree/main/docs"
+Source = "https://github.com/cntSafety/RiaGraphPython"
+Issues = "https://github.com/cntSafety/RiaGraph/issues"
 Changelog = "https://github.com/cntSafety/RiaGraph/releases"
 
 [project.optional-dependencies]
@@ -140,7 +169,8 @@ riag = "src_py"
 riag = ["py.typed"]
 
 [build-system]
-requires = ["setuptools", "wheel"]
+# 77 is the first setuptools to take an SPDX `license` string and `license-files`.
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.pytest.ini_options]

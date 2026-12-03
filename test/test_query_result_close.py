@@ -14,9 +14,9 @@ def test_query_result_close(tmp_path: Path, build_dir: Path) -> None:
         import sys
         sys.path.append(r"{build_dir!s}")
 
-        import riag as lb
-        db = lb.Database(r"{db_path!s}")
-        conn = lb.Connection(db)
+        import riag
+        db = riag.Database(r"{db_path!s}")
+        conn = riag.Connection(db)
         conn.execute('''
           CREATE NODE TABLE person (
             ID INT64,

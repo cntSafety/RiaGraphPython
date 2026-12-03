@@ -1,7 +1,7 @@
 from pathlib import Path
 
-import riag as lb
 import pytest
+import riag
 from conftest import get_db_file_path
 from riag_test_paths import RIAG_ROOT
 
@@ -90,8 +90,8 @@ def prevent_data_file_truncation(conn):
 
 @pytest.fixture
 def fsm_node_table_setup(tmp_path: Path):
-    db = lb.Database(get_db_file_path(tmp_path))
-    conn = lb.Connection(db)
+    db = riag.Database(get_db_file_path(tmp_path))
+    conn = riag.Connection(db)
     conn.execute("call threads=1")
     conn.execute("call auto_checkpoint=false")
     conn.execute(
@@ -122,8 +122,8 @@ def fsm_rel_table_setup(fsm_node_table_setup):
 
 @pytest.fixture
 def fsm_rel_group_setup(tmp_path: Path):
-    db = lb.Database(get_db_file_path(tmp_path))
-    conn = lb.Connection(db)
+    db = riag.Database(get_db_file_path(tmp_path))
+    conn = riag.Connection(db)
     conn.execute("call threads=1")
     conn.execute("call auto_checkpoint=false")
     conn.execute(

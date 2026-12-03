@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from textwrap import dedent
 
-import riag as lb
+import riag
 from conftest import get_db_file_path
 
 
@@ -16,8 +16,8 @@ def run_query_in_new_process(
         import sys
         sys.path.append(r"{build_dir!s}")
 
-        import riag as lb
-        db = lb.Database(r"{db_path!s}", max_db_size={max_db_size})
+        import riag
+        db = riag.Database(r"{db_path!s}", max_db_size={max_db_size})
         """) + queries
     return subprocess.Popen([sys.executable, "-c", code])
 
@@ -38,13 +38,16 @@ def run_query_then_kill(
 # When we reload the database we will replay from the WAL (which will be incomplete)
 def test_replay_after_kill(tmp_path: Path, build_dir: Path, max_db_size: int) -> None:
     queries = dedent("""
-    conn = lb.Connection(db)
+    conn = riag.Connection(db)
     conn.execute("CREATE NODE TABLE tab (id INT64, PRIMARY KEY (id));")
     conn.execute("UNWIND RANGE(1,100000) AS x UNWIND RANGE(1, 100000) AS y CREATE (:tab {id: x * 100000 + y});")
     """)
     run_query_then_kill(tmp_path, build_dir, queries, max_db_size)
     db_path = get_db_file_path(tmp_path)
-    with lb.Database(db_path, max_db_size=max_db_size) as db, lb.Connection(db) as conn:
+    with (
+        riag.Database(db_path, max_db_size=max_db_size) as db,
+        riag.Connection(db) as conn,
+    ):
         # previously committed queries should be valid after replaying WAL
         result = conn.execute("CALL show_tables() RETURN *")
         assert result.has_next()
@@ -57,7 +60,7 @@ def test_replay_with_exception(
     tmp_path: Path, build_dir: Path, max_db_size: int
 ) -> None:
     queries = dedent("""
-    conn = lb.Connection(db)
+    conn = riag.Connection(db)
     conn.execute("CREATE NODE TABLE tab (id INT64, PRIMARY KEY (id));")
     # some of these queries will throw exceptions
     for i in range(10):
@@ -70,7 +73,10 @@ def test_replay_with_exception(
     """)
     run_query_then_kill(tmp_path, build_dir, queries, max_db_size)
     db_path = get_db_file_path(tmp_path)
-    with lb.Database(db_path, max_db_size=max_db_size) as db, lb.Connection(db) as conn:
+    with (
+        riag.Database(db_path, max_db_size=max_db_size) as db,
+        riag.Connection(db) as conn,
+    ):
         # previously committed queries should be valid after replaying WAL
         result = conn.execute("match (t:tab) where t.id <= 5 return t.id")
         assert result.get_num_tuples() == 5

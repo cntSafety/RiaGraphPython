@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet
@@ -9,8 +10,8 @@ from ._backend import get_capi_module, get_pybind_module
 from .types import Type
 
 if TYPE_CHECKING:
-    import sys
     from types import TracebackType
+    from typing import Self
 
     from numpy.typing import NDArray
     from torch_geometric.data.feature_store import IndexType
@@ -19,14 +20,9 @@ if TYPE_CHECKING:
     from .torch_geometric_feature_store import RiaGFeatureStore
     from .torch_geometric_graph_store import RiaGGraphStore
 
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
-
 
 class Database:
-    """RiaG database instance."""
+    """RiaGraph database instance."""
 
     _VALID_BACKENDS: ClassVar[set[str]] = {"auto", "capi", "pybind"}
 
@@ -93,7 +89,7 @@ class Database:
 
         throw_on_wal_replay_failure: bool
             If true, any WAL replaying failure when loading the database will throw an error.
-            Otherwise, RiaG will silently ignore the failure and replay up to where the error
+            Otherwise, RiaGraph will silently ignore the failure and replay up to where the error
             occured.
 
         enable_checksums: bool
@@ -127,6 +123,11 @@ class Database:
         self.enable_multi_writes = enable_multi_writes
         self.backend = self._resolve_backend_preference(backend)
         self.is_closed = False
+        # Guards is_closed against connections being created while close() runs.
+        self._lifecycle = threading.Condition()
+        self._closing = False
+        # Set once close() has destroyed the native database and its children.
+        self._native_closed = False
 
         self._database: Any = None  # (type: _riag.Database from pybind11)
         self._pybind_database: Any = None
@@ -216,7 +217,13 @@ class Database:
     def init_database(self) -> None:
         """Initialize the database."""
         self.check_for_database_close()
-        if self._database is None:
+        if self._database is not None:
+            return
+        # Under the lock, so that a concurrent close() cannot miss the new database.
+        with self._lifecycle:
+            self.check_for_database_close()
+            if self._database is not None:
+                return
             if self._use_pybind_backend:
                 self._database = self.init_pybind_database()
             else:
@@ -257,7 +264,10 @@ class Database:
             if self.max_db_size is not None:
                 kwargs["max_db_size"] = self.max_db_size
 
-            self._pybind_database = pybind_module.Database(**kwargs)
+            with self._lifecycle:
+                self.check_for_database_close()
+                if self._pybind_database is None:
+                    self._pybind_database = pybind_module.Database(**kwargs)
 
         return self._pybind_database
 
@@ -375,18 +385,58 @@ class Database:
     def close(self) -> None:
         """
         Close the database. Once the database is closed, the lock on the database
-        files is released and the database can be opened in another process.
+        files is released and the database can be opened again, in this or in
+        another process.
+
+        The connections of the database are closed first, and with them their
+        query results and prepared statements: using them afterwards raises
+        "Database is closed". A query running on one of them in another thread
+        is interrupted, and close() returns once it has left the engine. Called
+        from a UDF while a connection of the database runs a query, or from
+        inside a call on one of its connections, close() raises instead.
 
         Note: Call to this method is not required. The Python garbage collector
         will automatically close the database when no references to the database
-        object exist. It is recommended not to call this method explicitly. If you
-        decide to manually close the database, make sure that all the QueryResult
-        and Connection objects are closed before calling this method.
+        object, its connections or their query results exist.
         """
-        if self.is_closed:
-            return
-        self.is_closed = True
+        from .connection import _check_database_close_allowed
 
+        with self._lifecycle:
+            if self.is_closed and not self._closing:
+                return
+        _check_database_close_allowed(self)
+        with self._lifecycle:
+            # Another thread is closing it: return once it is closed, or take
+            # over if that close() was aborted.
+            while self._closing:
+                self._lifecycle.wait()
+            if self.is_closed:
+                return
+            self._closing = True
+            # From here on no connection gets a native connection: init_connection()
+            # checks is_closed under this lock.
+            self.is_closed = True
+            connections = list(self._connections)
+
+        try:
+            # A native connection, result or prepared statement left alive would keep
+            # the database's files open past close(); see cntSafety/RiaGraph#342.
+            for connection in connections:
+                connection.close()
+            self._close_native()
+        except BaseException:
+            with self._lifecycle:
+                self.is_closed = self._native_closed
+                self._closing = False
+                self._lifecycle.notify_all()
+            raise
+        with self._lifecycle:
+            self._closing = False
+            self._lifecycle.notify_all()
+
+    def _close_native(self) -> None:
+        # The pybind database also destroys any native connection, result or
+        # prepared statement still referenced, and refuses while one runs a query.
         if self._database is not None:
             self._database.close()
             self._database: Any = None  # (type: _riag.Database from pybind11)
@@ -394,6 +444,7 @@ class Database:
         if self._pybind_database is not None:
             self._pybind_database.close()
             self._pybind_database = None
+        self._native_closed = True
 
     def check_for_database_close(self) -> None:
         """

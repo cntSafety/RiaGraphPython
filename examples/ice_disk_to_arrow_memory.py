@@ -10,12 +10,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import riag as lb
 import pyarrow.parquet as pq
+import riag
 
 
 def register_flat(
-    conn: lb.Connection,
+    conn: riag.Connection,
     data_dir: Path,
     node_table: str,
     rel_table: str,
@@ -32,12 +32,12 @@ def register_flat(
         rels,
         src_table,
         dst_table,
-        layout=lb.ArrowRelTableLayout.FLAT,
+        layout=riag.ArrowRelTableLayout.FLAT,
     )
 
 
 def register_csr(
-    conn: lb.Connection,
+    conn: riag.Connection,
     data_dir: Path,
     node_table: str,
     rel_table: str,
@@ -55,7 +55,7 @@ def register_csr(
         indices,
         src_table,
         dst_table,
-        layout=lb.ArrowRelTableLayout.CSR,
+        layout=riag.ArrowRelTableLayout.CSR,
         indptr_dataframe=indptr,
     )
 
@@ -74,7 +74,7 @@ def main() -> None:
     src_table = args.src_table or args.node_table
     dst_table = args.dst_table or args.node_table
 
-    db = lb.Database(":memory:")
+    db = riag.Database(":memory:")
     conn = db.connect()
     if args.layout == "flat":
         register_flat(
