@@ -22,7 +22,7 @@ pip install riagraph
 
 The package is imported as `riag`. Wheels are built for CPython 3.11 to 3.15 on
 
-- Linux x86_64, with glibc 2.28 or newer (manylinux) or musl 1.2 (Alpine)
+- Linux x86_64, with glibc 2.28 or newer (manylinux)
 - macOS arm64 (macOS 15 or newer)
 - Windows x86_64
 
@@ -30,8 +30,8 @@ The wheels do not bundle OpenSSL; they load the OpenSSL 3 libraries of your
 system. Most Linux distributions install them by default (otherwise install
 your distribution's OpenSSL 3 runtime package). On macOS run
 `brew install openssl@3`; on Windows install the OpenSSL 3 DLLs. Other
-platforms build from the source distribution, which needs CMake, a C++20
-compiler and the OpenSSL 3 headers.
+platforms, musl-based Linux such as Alpine included, build from the source
+distribution, which needs CMake, a C++20 compiler and the OpenSSL 3 headers.
 
 ## Example
 
